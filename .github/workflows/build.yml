@@ -1,0 +1,44 @@
+name: Build & Test LobbyBeacon
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 6 & 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: Restore
+        run: dotnet restore LobbyBeacon.csproj
+
+      - name: Build Release
+        run: dotnet build LobbyBeacon.csproj -c Release --no-restore
+
+      - name: Run Unit Tests
+        run: dotnet test tests/LobbyBeacon.Tests/LobbyBeacon.Tests.csproj -c Release
+
+      - name: Safety Check (Forbidden Symbols)
+        run: |
+          if grep -rnE "GetBroadcastVersion|IsVersionModded|CurrentModRegistration|HostModdedGame|GameDataTo|PackedGameDataTo|RpcSetName|RpcSetRole" src/; then
+            echo "Forbidden symbol detected in src/!"
+            exit 1
+          fi
+
+      - name: Upload LobbyBeacon.dll Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LobbyBeacon-Release
+          path: bin/Release/net6.0/LobbyBeacon.dll
+          if-no-files-found: error

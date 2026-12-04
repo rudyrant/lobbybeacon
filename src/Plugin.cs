@@ -1,0 +1,89 @@
+using BepInEx;
+using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using HarmonyLib;
+using Il2CppInterop.Runtime.Injection;
+using LobbyBeacon.Config;
+using LobbyBeacon.Modes;
+using LobbyBeacon.UI;
+using UnityEngine;
+
+namespace LobbyBeacon;
+
+[BepInPlugin(PluginGuid, PluginName, PluginVersion)]
+[BepInDependency(EhrPluginGuid, BepInDependency.DependencyFlags.SoftDependency)]
+public sealed class Plugin : BasePlugin
+{
+    public const string PluginGuid = "com.custom.lobbybeacon";
+    public const string PluginName = "LobbyBeacon";
+    public const string PluginVersion = "1.0.0";
+    public const string EhrPluginGuid = "com.gurge44.endlesshostroles";
+
+    internal static new ManualLogSource Log { get; private set; } = null!;
+    internal static new BeaconConfig Config { get; private set; } = null!;
+    internal static PublisherController? Publisher { get; private set; }
+    internal static BeaconController? Beacon { get; private set; }
+    internal static BeaconOverlay? Overlay { get; private set; }
+    internal static BeaconRunner? Runner { get; private set; }
+
+    private Harmony? _harmony;
+
+    public override void Load()
+    {
+        Log = base.Log;
+        Config = new BeaconConfig(base.Config);
+
+        bool hasEhr = IL2CPPChainloader.Instance?.Plugins?.ContainsKey(EhrPluginGuid) == true;
+        PluginRunMode resolvedMode = Config.Mode.Value switch
+        {
+            PluginRunMode.Publisher => PluginRunMode.Publisher,
+            PluginRunMode.Beacon => PluginRunMode.Beacon,
+            _ => hasEhr ? PluginRunMode.Publisher : PluginRunMode.Beacon
+        };
+
+        Overlay = new BeaconOverlay(Config);
+
+        if (resolvedMode == PluginRunMode.Publisher)
+        {
+            Publisher = new PublisherController(
+                Config,
+                msg => Log.LogInfo(msg),
+                msg => Log.LogError(msg));
+            Log.LogInfo($"LobbyBeacon v{PluginVersion} started in PUBLISHER mode (EHR detected={hasEhr}).");
+        }
+        else
+        {
+            Beacon = new BeaconController(
+                Config,
+                msg => Log.LogInfo(msg),
+                msg => Log.LogError(msg),
+                () => Overlay?.Toggle());
+            Log.LogInfo($"LobbyBeacon v{PluginVersion} started in BEACON mode (EHR detected={hasEhr}).");
+        }
+
+        ClassInjector.RegisterTypeInIl2Cpp<BeaconRunner>();
+        var runnerGo = new GameObject("LobbyBeaconRunner");
+        UnityEngine.Object.DontDestroyOnLoad(runnerGo);
+        runnerGo.hideFlags = HideFlags.HideAndDontSave;
+        Runner = runnerGo.AddComponent<BeaconRunner>();
+
+        _harmony = new Harmony(PluginGuid);
+        _harmony.PatchAll();
+    }
+
+    public override bool Unload()
+    {
+        try
+        {
+            Beacon?.Dispose();
+            _harmony?.UnpatchSelf();
+            if (Runner != null)
+                UnityEngine.Object.Destroy(Runner.gameObject);
+        }
+        catch (Exception ex)
+        {
+            Log?.LogError($"Unload error: {ex}");
+        }
+        return base.Unload();
+    }
+}

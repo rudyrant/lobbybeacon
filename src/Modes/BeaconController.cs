@@ -1,3 +1,4 @@
+using AmongUs.Data;
 using AmongUs.GameOptions;
 using InnerNet;
 using LobbyBeacon.Config;
@@ -9,6 +10,7 @@ namespace LobbyBeacon.Modes;
 public sealed class BeaconController : IDisposable
 {
     private const double FilePollIntervalSeconds = 1.5;
+    private const double ChatStatusPollIntervalSeconds = 0.5;
     private const double AutoPublicDelaySeconds = 2.5;
     private const double MaxLobbyLifetimeSeconds = 600.0;
     private const double RotateKickDelayAfterNoticeSeconds = 1.5;
@@ -28,6 +30,7 @@ public sealed class BeaconController : IDisposable
 
     private DateTime _lastFileWriteUtc = DateTime.MinValue;
     private DateTimeOffset _nextFilePollUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _nextChatStatusPollUtc = DateTimeOffset.MinValue;
     private DateTimeOffset? _autoPublicDueUtc;
     private DateTimeOffset _lobbyStartedUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastReminderUtc = DateTimeOffset.MinValue;
@@ -38,10 +41,12 @@ public sealed class BeaconController : IDisposable
     private bool _waitingForRotateNoticeSend;
 
     private bool _autoPublicAttemptedThisLobby;
+    private bool _loggedFreeChatBlockThisLobby;
     private bool _wasActiveHostLobby;
     private string _lastAnnouncedCode = "";
     private string _syncSource = "None";
     private DateTimeOffset _lastSyncReceivedUtc = DateTimeOffset.MinValue;
+    private FreeChatCheckResult _lastFreeChatCheck = new(true, "Checking...", null);
 
     public BeaconController(
         BeaconConfig config,
@@ -106,6 +111,10 @@ public sealed class BeaconController : IDisposable
         _chatLimiter.RemainingCooldownSeconds(DateTimeOffset.UtcNow);
 
     public int QueuedChatCount => _chatLimiter.PendingCount;
+    public string ChatStatusSummary => _lastFreeChatCheck.ShortStatus;
+    public string? FreeChatBlockReason => _lastFreeChatCheck.BlockReason;
+    public string LastChatSendSummary { get; private set; } = "";
+    public string LastDisconnectSummary { get; private set; } = "";
 
     public string GetSyncSourceDescription(DateTimeOffset nowUtc)
     {
@@ -127,14 +136,23 @@ public sealed class BeaconController : IDisposable
         _lobbyStartedUtc = now;
         _lastReminderUtc = now;
         _autoPublicAttemptedThisLobby = false;
+        _loggedFreeChatBlockThisLobby = false;
         _autoPublicDueUtc = _config.AutoMakePublic.Value ? now.AddSeconds(AutoPublicDelaySeconds) : null;
         _joinDebouncer.Cancel();
         _slotRotator.Clear();
         ClearPendingRotateKick();
         _rehostPlanner.Reset();
         _chatLimiter.Clear();
+        LastChatSendSummary = "";
+        LastDisconnectSummary = "";
 
-        _logInfo("Beacon lobby started as online vanilla host.");
+        FreeChatCheckResult chatCheck = RefreshFreeChatStatus();
+        _logInfo($"Beacon lobby started as online vanilla host (chat={chatCheck.ShortStatus}).");
+        if (!chatCheck.CanSendFreeChat && !string.IsNullOrEmpty(chatCheck.BlockReason))
+        {
+            _loggedFreeChatBlockThisLobby = true;
+            _logError(chatCheck.BlockReason);
+        }
     }
 
     public void OnPlayerJoined(ClientData? client)
@@ -161,7 +179,7 @@ public sealed class BeaconController : IDisposable
             ClearPendingRotateKick();
     }
 
-    public void OnDisconnected(DisconnectReasons reason = DisconnectReasons.Unknown)
+    public void OnDisconnected(DisconnectReasons reason = DisconnectReasons.Unknown, string? customReason = null)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         _autoPublicDueUtc = null;
@@ -172,6 +190,15 @@ public sealed class BeaconController : IDisposable
 
         bool wasHostingOrRetrying = _wasActiveHostLobby || _rehostPlanner.IsAttemptInFlight;
         _wasActiveHostLobby = false;
+
+        if (wasHostingOrRetrying)
+        {
+            string trimmedCustom = string.IsNullOrWhiteSpace(customReason) ? "" : customReason.Trim();
+            LastDisconnectSummary = string.IsNullOrEmpty(trimmedCustom)
+                ? reason.ToString()
+                : $"{reason} ({trimmedCustom})";
+            _logInfo($"Beacon disconnected (reason={LastDisconnectSummary}, chat={_lastFreeChatCheck.ShortStatus}).");
+        }
 
         if (!wasHostingOrRetrying || !_config.AutoRehostOnTimeout.Value)
         {
@@ -203,6 +230,16 @@ public sealed class BeaconController : IDisposable
     {
         if (!IsHostingBeaconLobby)
             return;
+
+        FreeChatCheckResult chatCheck = RefreshFreeChatStatus();
+        if (!chatCheck.CanSendFreeChat)
+        {
+            LastChatSendSummary = "Blocked";
+            _logError($"Send Now blocked to prevent server kick: {chatCheck.BlockReason}");
+            ShowLocalChat(chatCheck.BlockReason ?? "Free Chat is disabled.");
+            return;
+        }
+
         string msg = BuildFormattedMessage(DateTimeOffset.UtcNow);
         _chatLimiter.Enqueue(msg);
     }
@@ -294,6 +331,12 @@ public sealed class BeaconController : IDisposable
     {
         _chatLimiter.UpdateMinInterval(_config.EffectiveMinChatIntervalSeconds);
         _joinDebouncer.UpdateDelay(_config.JoinGreetingDelaySeconds.Value);
+
+        if (nowUtc >= _nextChatStatusPollUtc)
+        {
+            _nextChatStatusPollUtc = nowUtc.AddSeconds(ChatStatusPollIntervalSeconds);
+            RefreshFreeChatStatus();
+        }
 
         DrainSyncInputs(nowUtc);
 
@@ -405,7 +448,7 @@ public sealed class BeaconController : IDisposable
 
     private void HandleAnnouncements(DateTimeOffset nowUtc)
     {
-        if (IsPaused)
+        if (IsPaused || !_lastFreeChatCheck.CanSendFreeChat)
             return;
 
         if (!HasRemotePlayers())
@@ -541,12 +584,30 @@ public sealed class BeaconController : IDisposable
         if (local == null)
             return;
 
+        if (_chatLimiter.PendingCount == 0)
+            return;
+
+        FreeChatCheckResult chatCheck = RefreshFreeChatStatus();
+        if (!chatCheck.CanSendFreeChat)
+        {
+            _chatLimiter.Clear();
+            LastChatSendSummary = "Blocked";
+            if (!_loggedFreeChatBlockThisLobby)
+            {
+                _loggedFreeChatBlockThisLobby = true;
+                _logError($"Skipped RpcSendChat to prevent server kick: {chatCheck.BlockReason}");
+            }
+            return;
+        }
+
         if (_chatLimiter.TryDequeue(nowUtc, out string msg))
         {
             if (CurrentState.HasValidRoomCode)
                 _lastAnnouncedCode = CurrentState.RoomCode;
 
-            local.RpcSendChat(msg);
+            bool sent = local.RpcSendChat(msg);
+            LastChatSendSummary = sent ? "Sent OK" : "Rpc=False";
+            _logInfo($"Beacon RpcSendChat (ok={sent}, len={msg.Length}, chat={chatCheck.ShortStatus}): {msg}");
 
             if (_waitingForRotateNoticeSend && string.Equals(msg, RotateNoticeMessage, StringComparison.Ordinal))
             {
@@ -554,6 +615,52 @@ public sealed class BeaconController : IDisposable
                 _pendingRotateKickDueUtc = nowUtc.AddSeconds(RotateKickDelayAfterNoticeSeconds);
             }
         }
+    }
+
+    private FreeChatCheckResult RefreshFreeChatStatus()
+    {
+        bool? accountFreeChatAllowed = null;
+        int? settingsChatMode = null;
+        int? serverChatMode = null;
+
+        try
+        {
+            if (DestroyableSingleton<EOSManager>.InstanceExists && DestroyableSingleton<EOSManager>.Instance != null)
+            {
+                var eos = DestroyableSingleton<EOSManager>.Instance;
+                if (eos.HasFinishedLoginFlow())
+                    accountFreeChatAllowed = eos.IsFreechatAllowed();
+            }
+        }
+        catch
+        {
+            // Keep null if EOSManager is unavailable.
+        }
+
+        try
+        {
+            var multiplayer = DataManager.Settings?.Multiplayer;
+            if (multiplayer != null)
+                settingsChatMode = (int)multiplayer.ChatMode;
+        }
+        catch
+        {
+            // Keep null if settings are unavailable.
+        }
+
+        try
+        {
+            var client = AmongUsClient.Instance;
+            if (client != null)
+                serverChatMode = client.LastServerChatMode;
+        }
+        catch
+        {
+            // Keep null if client is unavailable.
+        }
+
+        _lastFreeChatCheck = FreeChatGuard.Evaluate(accountFreeChatAllowed, settingsChatMode, serverChatMode);
+        return _lastFreeChatCheck;
     }
 
     private void TryTriggerRehost(DateTimeOffset nowUtc)

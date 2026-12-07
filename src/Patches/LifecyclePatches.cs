@@ -61,8 +61,11 @@ internal static class CommonLifecyclePatches
             DisconnectReasons reason = __instance != null
                 ? __instance.LastDisconnectReason
                 : DisconnectReasons.Unknown;
+            string? customReason = __instance != null
+                ? __instance.LastCustomDisconnect
+                : null;
             Plugin.Publisher?.OnDisconnected();
-            Plugin.Beacon?.OnDisconnected(reason);
+            Plugin.Beacon?.OnDisconnected(reason, customReason);
         }
         catch (Exception ex)
         {

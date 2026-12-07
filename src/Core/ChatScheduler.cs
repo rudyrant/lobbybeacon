@@ -102,3 +102,52 @@ public sealed class JoinBurstDebouncer
         return true;
     }
 }
+
+public readonly record struct FreeChatCheckResult(
+    bool CanSendFreeChat,
+    string ShortStatus,
+    string? BlockReason);
+
+public static class FreeChatGuard
+{
+    public const int ModeFreeChatOrQuickChat = 1;
+    public const int ModeQuickChatOnly = 2;
+
+    public static FreeChatCheckResult Evaluate(
+        bool? accountFreeChatAllowed,
+        int? settingsChatMode,
+        int? serverChatMode)
+    {
+        if (accountFreeChatAllowed == false)
+        {
+            return new FreeChatCheckResult(
+                false,
+                "BLOCKED (Account)",
+                "FREE CHAT BLOCKED: Account does not allow Free Chat (IsFreechatAllowed=False).");
+        }
+
+        if (serverChatMode == ModeQuickChatOnly)
+        {
+            return new FreeChatCheckResult(
+                false,
+                "BLOCKED (Lobby=QuickChat)",
+                "FREE CHAT BLOCKED: Lobby is Quick-Chat-Only (Srv=2). Set Settings > Data > Chat Type to Free or Quick Chat, then recreate lobby.");
+        }
+
+        if (settingsChatMode == ModeQuickChatOnly)
+        {
+            return new FreeChatCheckResult(
+                false,
+                "BLOCKED (Settings=QuickChat)",
+                "FREE CHAT BLOCKED: Settings > Data > Chat Type is Quick Chat Only. Switch to Free or Quick Chat, then recreate lobby.");
+        }
+
+        string srvTag = serverChatMode.HasValue && serverChatMode.Value > 0 ? $"Srv:{serverChatMode.Value}" : "Srv:-";
+        string setTag = settingsChatMode == ModeFreeChatOrQuickChat
+            ? "Free"
+            : settingsChatMode.HasValue
+                ? $"Mode:{settingsChatMode.Value}"
+                : "Unknown";
+        return new FreeChatCheckResult(true, $"{setTag} ({srvTag})", null);
+    }
+}

@@ -100,6 +100,53 @@ public sealed class ChatRateLimiterAndDebounceTests
         Assert.False(debouncer.IsPending);
         Assert.False(debouncer.PollDue(t0.AddSeconds(10.0)));
     }
+
+    [Fact]
+    public void FreeChatGuard_BlocksWhenAccountDisallowsFreeChat()
+    {
+        var result = FreeChatGuard.Evaluate(
+            accountFreeChatAllowed: false,
+            settingsChatMode: FreeChatGuard.ModeFreeChatOrQuickChat,
+            serverChatMode: FreeChatGuard.ModeFreeChatOrQuickChat);
+
+        Assert.False(result.CanSendFreeChat);
+        Assert.Contains("Account", result.ShortStatus);
+        Assert.NotNull(result.BlockReason);
+    }
+
+    [Fact]
+    public void FreeChatGuard_BlocksWhenSettingsOrServerIsQuickChatOnly()
+    {
+        var settingsBlocked = FreeChatGuard.Evaluate(
+            accountFreeChatAllowed: true,
+            settingsChatMode: FreeChatGuard.ModeQuickChatOnly,
+            serverChatMode: 0);
+        Assert.False(settingsBlocked.CanSendFreeChat);
+        Assert.Contains("Quick Chat Only", settingsBlocked.BlockReason);
+
+        var serverBlocked = FreeChatGuard.Evaluate(
+            accountFreeChatAllowed: true,
+            settingsChatMode: FreeChatGuard.ModeFreeChatOrQuickChat,
+            serverChatMode: FreeChatGuard.ModeQuickChatOnly);
+        Assert.False(serverBlocked.CanSendFreeChat);
+        Assert.Contains("Quick-Chat-Only", serverBlocked.BlockReason);
+    }
+
+    [Fact]
+    public void FreeChatGuard_AllowsWhenFreeChatEnabledOrUnknown()
+    {
+        var allowed = FreeChatGuard.Evaluate(
+            accountFreeChatAllowed: true,
+            settingsChatMode: FreeChatGuard.ModeFreeChatOrQuickChat,
+            serverChatMode: FreeChatGuard.ModeFreeChatOrQuickChat);
+        Assert.True(allowed.CanSendFreeChat);
+        Assert.Equal("Free (Srv:1)", allowed.ShortStatus);
+        Assert.Null(allowed.BlockReason);
+
+        var unknown = FreeChatGuard.Evaluate(null, null, 0);
+        Assert.True(unknown.CanSendFreeChat);
+        Assert.Equal("Unknown (Srv:-)", unknown.ShortStatus);
+    }
 }
 
 public sealed class TemplateAndStateTests

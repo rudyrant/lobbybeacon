@@ -79,12 +79,17 @@ public sealed class BeaconOverlay
         float pillH = BasePillHeight * scale;
         ClampPosition(pillW, pillH);
 
+        bool beaconWarn = beacon != null && (beacon.IsRegionMismatch || beacon.FreeChatBlockReason != null);
         string pillLabel = beacon != null
-            ? (beacon.IsRegionMismatch ? "[LB: MISMATCH]" : $"[LB: {(beacon.CurrentState.HasValidRoomCode ? beacon.CurrentState.RoomCode : "BEACON")}]")
+            ? (beacon.FreeChatBlockReason != null
+                ? "[LB: NO CHAT]"
+                : beacon.IsRegionMismatch
+                    ? "[LB: MISMATCH]"
+                    : $"[LB: {(beacon.CurrentState.HasValidRoomCode ? beacon.CurrentState.RoomCode : "BEACON")}]")
             : $"[LB: {(publisher?.CurrentState.HasValidRoomCode == true ? publisher.CurrentState.RoomCode : "PUB")}]";
 
         var rect = new Rect(_pos.x, _pos.y, pillW, pillH);
-        GUIStyle style = beacon?.IsRegionMismatch == true ? _pillWarnStyle! : _pillNormalStyle!;
+        GUIStyle style = beaconWarn ? _pillWarnStyle! : _pillNormalStyle!;
         if (GUI.Button(rect, pillLabel, style))
             IsExpanded = true;
     }
@@ -201,22 +206,34 @@ public sealed class BeaconOverlay
         string? warnText = beacon.IsRegionMismatch
             ? $"<b>REGION MISMATCH: Local={SafeText(beacon.LocalRegionName)} vs Host={SafeText(s.Region)}</b>"
             : null;
+        string? chatWarnText = beacon.FreeChatBlockReason != null
+            ? $"<b>{beacon.FreeChatBlockReason}</b>"
+            : null;
         string line1 = $"Target: <b>{code}</b> | Status: {effectiveStatus}";
         string line2 = $"EHR Players: {s.Players}/{s.MaxPlayers} | Region: {SafeText(s.Region)}";
         string line3 = $"Sync: {beacon.GetSyncSourceDescription(now)} | HTTP: {beacon.HttpStatusLabel}";
         string line4 = $"Uptime: {uptimeText} | Chat CD: {cd:0.0}s (Q:{beacon.QueuedChatCount})";
+        string chatTail = !string.IsNullOrEmpty(beacon.LastDisconnectSummary)
+            ? $" | Last DC: {beacon.LastDisconnectSummary}"
+            : !string.IsNullOrEmpty(beacon.LastChatSendSummary)
+                ? $" | Last: {beacon.LastChatSendSummary}"
+                : "";
+        string line5 = $"Chat: {beacon.ChatStatusSummary}{chatTail}";
 
         float warnPad = 4f * scale;
         float hMode = MeasureLine(lineMode, innerW, _labelStyle!, scale);
         float hWarn = warnText != null ? MeasureLine(warnText, innerW - warnPad * 2f, _warnLabelStyle!, scale) + warnPad * 2f : 0f;
+        float hChatWarn = chatWarnText != null ? MeasureLine(chatWarnText, innerW - warnPad * 2f, _warnLabelStyle!, scale) + warnPad * 2f : 0f;
         float h1 = MeasureLine(line1, innerW, _labelStyle!, scale);
         float h2 = MeasureLine(line2, innerW, _labelStyle!, scale);
         float h3 = MeasureLine(line3, innerW, _labelStyle!, scale);
         float h4 = MeasureLine(line4, innerW, _labelStyle!, scale);
+        float h5 = MeasureLine(line5, innerW, _labelStyle!, scale);
 
         float totalH = headerH + pad + hMode + gap
             + (warnText != null ? hWarn + gap : 0f)
-            + h1 + gap + h2 + gap + h3 + gap + h4
+            + (chatWarnText != null ? hChatWarn + gap : 0f)
+            + h1 + gap + h2 + gap + h3 + gap + h4 + gap + h5
             + gap * 1.5f + btnH + gap + smallBtnH + pad;
 
         ClampPosition(panelW, totalH);
@@ -240,10 +257,19 @@ public sealed class BeaconOverlay
             y += hWarn + gap;
         }
 
+        if (chatWarnText != null)
+        {
+            var chatWarnRect = new Rect(x, y, innerW, hChatWarn);
+            GUI.Box(chatWarnRect, string.Empty, _warnBgStyle!);
+            GUI.Label(new Rect(x + warnPad, y + warnPad, innerW - warnPad * 2f, hChatWarn - warnPad * 2f), chatWarnText, _warnLabelStyle!);
+            y += hChatWarn + gap;
+        }
+
         GUI.Label(new Rect(x, y, innerW, h1), line1, _labelStyle!); y += h1 + gap;
         GUI.Label(new Rect(x, y, innerW, h2), line2, _labelStyle!); y += h2 + gap;
         GUI.Label(new Rect(x, y, innerW, h3), line3, _labelStyle!); y += h3 + gap;
-        GUI.Label(new Rect(x, y, innerW, h4), line4, _labelStyle!); y += h4 + gap * 1.5f;
+        GUI.Label(new Rect(x, y, innerW, h4), line4, _labelStyle!); y += h4 + gap;
+        GUI.Label(new Rect(x, y, innerW, h5), line5, _labelStyle!); y += h5 + gap * 1.5f;
 
         float halfW = (innerW - gap) * 0.5f;
         if (GUI.Button(new Rect(x, y, halfW, btnH), beacon.IsPaused ? "Resume" : "Pause", beacon.IsPaused ? _btnActiveStyle! : _btnNormalStyle!))

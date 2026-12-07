@@ -5,7 +5,7 @@ using LobbyBeacon.Core;
 namespace LobbyBeacon.Patches;
 
 [HarmonyPatch]
-internal static class LifecyclePatches
+internal static class CommonLifecyclePatches
 {
     [HarmonyPatch(typeof(LobbyBehaviour), nameof(LobbyBehaviour.Start))]
     [HarmonyPostfix]
@@ -19,20 +19,6 @@ internal static class LifecyclePatches
         catch (Exception ex)
         {
             Plugin.Log.LogError($"LobbyStartPostfix error: {ex}");
-        }
-    }
-
-    [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnGameJoined))]
-    [HarmonyPostfix]
-    private static void OnGameJoinedPostfix()
-    {
-        try
-        {
-            Plugin.Publisher?.OnPlayersChanged();
-        }
-        catch (Exception ex)
-        {
-            Plugin.Log.LogError($"OnGameJoinedPostfix error: {ex}");
         }
     }
 
@@ -66,6 +52,42 @@ internal static class LifecyclePatches
         }
     }
 
+    [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnDisconnected))]
+    [HarmonyPostfix]
+    private static void OnDisconnectedPostfix(AmongUsClient __instance)
+    {
+        try
+        {
+            DisconnectReasons reason = __instance != null
+                ? __instance.LastDisconnectReason
+                : DisconnectReasons.Unknown;
+            Plugin.Publisher?.OnDisconnected();
+            Plugin.Beacon?.OnDisconnected(reason);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogError($"OnDisconnectedPostfix error: {ex}");
+        }
+    }
+}
+
+[HarmonyPatch]
+internal static class PublisherLifecyclePatches
+{
+    [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnGameJoined))]
+    [HarmonyPostfix]
+    private static void OnGameJoinedPostfix()
+    {
+        try
+        {
+            Plugin.Publisher?.OnGameJoined();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogError($"OnGameJoinedPostfix error: {ex}");
+        }
+    }
+
     [HarmonyPatch(typeof(ShipStatus), nameof(ShipStatus.Start))]
     [HarmonyPostfix]
     private static void ShipStartPostfix()
@@ -93,22 +115,11 @@ internal static class LifecyclePatches
             Plugin.Log.LogError($"OnGameEndPostfix error: {ex}");
         }
     }
+}
 
-    [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnDisconnected))]
-    [HarmonyPostfix]
-    private static void OnDisconnectedPostfix()
-    {
-        try
-        {
-            Plugin.Publisher?.OnDisconnected();
-            Plugin.Beacon?.OnDisconnected();
-        }
-        catch (Exception ex)
-        {
-            Plugin.Log.LogError($"OnDisconnectedPostfix error: {ex}");
-        }
-    }
-
+[HarmonyPatch]
+internal static class BeaconChatPatches
+{
     [HarmonyPatch(typeof(ChatController), nameof(ChatController.SendChat))]
     [HarmonyPrefix]
     private static bool ChatSendPrefix(ChatController __instance)

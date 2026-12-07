@@ -5,7 +5,7 @@ public sealed class ChatRateLimiter
     public const double HardMinIntervalSeconds = 3.2;
 
     private readonly Queue<string> _queue = new();
-    private readonly double _minIntervalSeconds;
+    private double _minIntervalSeconds;
     private DateTimeOffset _lastSentUtc = DateTimeOffset.MinValue;
 
     public ChatRateLimiter(double configuredIntervalSeconds)
@@ -16,6 +16,11 @@ public sealed class ChatRateLimiter
     public double MinIntervalSeconds => _minIntervalSeconds;
     public int PendingCount => _queue.Count;
     public DateTimeOffset LastSentUtc => _lastSentUtc;
+
+    public void UpdateMinInterval(double configuredIntervalSeconds)
+    {
+        _minIntervalSeconds = Math.Max(HardMinIntervalSeconds, configuredIntervalSeconds);
+    }
 
     public bool Enqueue(string? rawMessage)
     {
@@ -57,7 +62,7 @@ public sealed class ChatRateLimiter
 
 public sealed class JoinBurstDebouncer
 {
-    private readonly double _delaySeconds;
+    private double _delaySeconds;
     private DateTimeOffset? _dueUtc;
     private int _coalescedJoins;
 
@@ -66,8 +71,14 @@ public sealed class JoinBurstDebouncer
         _delaySeconds = Math.Max(0.5, delaySeconds);
     }
 
+    public double DelaySeconds => _delaySeconds;
     public bool IsPending => _dueUtc.HasValue;
     public int CoalescedJoins => _coalescedJoins;
+
+    public void UpdateDelay(double delaySeconds)
+    {
+        _delaySeconds = Math.Max(0.5, delaySeconds);
+    }
 
     public void NotifyJoin(DateTimeOffset nowUtc)
     {

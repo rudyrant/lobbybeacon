@@ -11,6 +11,9 @@ public sealed class BeaconController : IDisposable
     private const double FilePollIntervalSeconds = 1.5;
     private const double AutoPublicDelaySeconds = 2.5;
     private const double MaxLobbyLifetimeSeconds = 600.0;
+    private const double RotateKickDelayAfterNoticeSeconds = 1.5;
+    private const double RotateKickMaxWaitSeconds = 5.0;
+    private const string RotateNoticeMessage = "Rotating lobby slots so new players can see the modded code. Thank you!";
 
     private readonly BeaconConfig _config;
     private readonly Action<string> _logInfo;
@@ -29,6 +32,10 @@ public sealed class BeaconController : IDisposable
     private DateTimeOffset _lobbyStartedUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastReminderUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastRotateNoticeUtc = DateTimeOffset.MinValue;
+
+    private int? _pendingRotateKickClientId;
+    private DateTimeOffset? _pendingRotateKickDueUtc;
+    private bool _waitingForRotateNoticeSend;
 
     private bool _autoPublicAttemptedThisLobby;
     private bool _wasActiveHostLobby;
@@ -49,7 +56,11 @@ public sealed class BeaconController : IDisposable
 
         _chatLimiter = new ChatRateLimiter(config.EffectiveMinChatIntervalSeconds);
         _joinDebouncer = new JoinBurstDebouncer(config.JoinGreetingDelaySeconds.Value);
-        _httpServer = new EmbeddedHttpServer(config.Token.Value, logInfo, logError);
+        _httpServer = new EmbeddedHttpServer(
+            config.Token.Value,
+            logInfo,
+            logError,
+            allowLan: config.AllowLanHttp.Value);
 
         CurrentState = new BeaconState
         {
@@ -66,6 +77,12 @@ public sealed class BeaconController : IDisposable
     public bool IsManualOverride { get; private set; }
     public bool IsHttpListening => _httpServer.IsListening;
     public int HttpListenPort => _httpServer.Port;
+    public string HttpStatusLabel =>
+        !_httpServer.IsListening
+            ? "Off"
+            : _httpServer.IsLoopbackOnly
+                ? $"127.0.0.1:{_httpServer.Port}"
+                : $"*:{_httpServer.Port}";
 
     public bool IsHostingBeaconLobby =>
         AmongUsClient.Instance != null
@@ -113,6 +130,7 @@ public sealed class BeaconController : IDisposable
         _autoPublicDueUtc = _config.AutoMakePublic.Value ? now.AddSeconds(AutoPublicDelaySeconds) : null;
         _joinDebouncer.Cancel();
         _slotRotator.Clear();
+        ClearPendingRotateKick();
         _rehostPlanner.Reset();
         _chatLimiter.Clear();
 
@@ -135,26 +153,43 @@ public sealed class BeaconController : IDisposable
 
     public void OnPlayerLeft(ClientData? client)
     {
-        if (client != null)
-            _slotRotator.RecordLeave(client.Id);
+        if (client == null)
+            return;
+
+        _slotRotator.RecordLeave(client.Id);
+        if (_pendingRotateKickClientId == client.Id)
+            ClearPendingRotateKick();
     }
 
-    public void OnDisconnected()
+    public void OnDisconnected(DisconnectReasons reason = DisconnectReasons.Unknown)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         _autoPublicDueUtc = null;
         _joinDebouncer.Cancel();
         _slotRotator.Clear();
+        ClearPendingRotateKick();
         _chatLimiter.Clear();
 
-        if (_wasActiveHostLobby && _config.AutoRehostOnTimeout.Value)
-        {
-            if (_rehostPlanner.ScheduleRetry(now))
-                _logInfo($"Beacon lobby disconnected; scheduled auto-rehost attempt {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries}.");
-            else
-                _logError("Auto-rehost reached max consecutive retries (5); stopping.");
-        }
+        bool wasHostingOrRetrying = _wasActiveHostLobby || _rehostPlanner.IsAttemptInFlight;
         _wasActiveHostLobby = false;
+
+        if (!wasHostingOrRetrying || !_config.AutoRehostOnTimeout.Value)
+        {
+            _rehostPlanner.CancelPending();
+            return;
+        }
+
+        if (!RehostPolicy.ShouldAutoRehost((int)reason))
+        {
+            _rehostPlanner.Reset();
+            _logInfo($"Beacon disconnected ({reason}); skipping auto-rehost.");
+            return;
+        }
+
+        if (_rehostPlanner.NotifyAttemptFailed(now))
+            _logInfo($"Beacon disconnected ({reason}); scheduled auto-rehost attempt {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries}.");
+        else
+            _logError($"Auto-rehost reached max consecutive retries ({RehostBackoffPlanner.MaxConsecutiveRetries}); stopping.");
     }
 
     public void TogglePause()
@@ -200,6 +235,7 @@ public sealed class BeaconController : IDisposable
             case BeaconCommandKind.SetAuto:
                 IsManualOverride = false;
                 _lastFileWriteUtc = DateTime.MinValue;
+                CurrentState = CurrentState with { UpdatedUtc = default, Seq = 0 };
                 ShowLocalChat("Returned to automatic file/HTTP sync.");
                 break;
 
@@ -256,12 +292,14 @@ public sealed class BeaconController : IDisposable
 
     public void Tick(DateTimeOffset nowUtc)
     {
+        _chatLimiter.UpdateMinInterval(_config.EffectiveMinChatIntervalSeconds);
+        _joinDebouncer.UpdateDelay(_config.JoinGreetingDelaySeconds.Value);
+
         DrainSyncInputs(nowUtc);
 
         if (!IsHostingBeaconLobby)
         {
-            if (_config.AutoRehostOnTimeout.Value && _rehostPlanner.PollDue(nowUtc))
-                TryTriggerRehost();
+            HandleRehostLoop(nowUtc);
             return;
         }
 
@@ -269,6 +307,28 @@ public sealed class BeaconController : IDisposable
         HandleAnnouncements(nowUtc);
         HandleSlotRotation(nowUtc);
         DrainChatQueue(nowUtc);
+    }
+
+    private void HandleRehostLoop(DateTimeOffset nowUtc)
+    {
+        if (!_config.AutoRehostOnTimeout.Value)
+        {
+            if (_rehostPlanner.IsPending || _rehostPlanner.IsAttemptInFlight)
+                _rehostPlanner.CancelPending();
+            return;
+        }
+
+        if (_rehostPlanner.IsAttemptTimedOut(nowUtc))
+        {
+            if (_rehostPlanner.NotifyAttemptFailed(nowUtc))
+                _logInfo($"Auto-rehost attempt timed out; scheduled retry {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries}.");
+            else
+                _logError($"Auto-rehost reached max consecutive retries ({RehostBackoffPlanner.MaxConsecutiveRetries}); stopping.");
+            return;
+        }
+
+        if (_rehostPlanner.PollDue(nowUtc))
+            TryTriggerRehost(nowUtc);
     }
 
     private void DrainSyncInputs(DateTimeOffset nowUtc)
@@ -289,6 +349,9 @@ public sealed class BeaconController : IDisposable
 
     private void ApplySyncedState(BeaconState incoming, string source, DateTimeOffset nowUtc)
     {
+        if (!BeaconState.ShouldAcceptIncoming(CurrentState, incoming))
+            return;
+
         string prevCode = CurrentState.RoomCode;
         CurrentState = incoming;
         _syncSource = source;
@@ -309,7 +372,24 @@ public sealed class BeaconController : IDisposable
 
     private void HandleAutoPublic(DateTimeOffset nowUtc)
     {
-        if (_autoPublicAttemptedThisLobby || !_autoPublicDueUtc.HasValue || nowUtc < _autoPublicDueUtc.Value)
+        if (_autoPublicAttemptedThisLobby)
+            return;
+
+        if (!_config.AutoMakePublic.Value)
+        {
+            _autoPublicDueUtc = null;
+            return;
+        }
+
+        if (!_autoPublicDueUtc.HasValue)
+        {
+            DateTimeOffset earliest = _lobbyStartedUtc != DateTimeOffset.MinValue
+                ? _lobbyStartedUtc.AddSeconds(AutoPublicDelaySeconds)
+                : nowUtc;
+            _autoPublicDueUtc = earliest > nowUtc ? earliest : nowUtc;
+        }
+
+        if (nowUtc < _autoPublicDueUtc.Value)
             return;
 
         _autoPublicDueUtc = null;
@@ -359,11 +439,33 @@ public sealed class BeaconController : IDisposable
     private void HandleSlotRotation(DateTimeOffset nowUtc)
     {
         if (!_config.AutoRotateWhenFull.Value)
+        {
+            ClearPendingRotateKick();
             return;
+        }
 
         var client = AmongUsClient.Instance;
         if (client == null || PlayerControl.AllPlayerControls == null)
             return;
+
+        if (_pendingRotateKickClientId.HasValue)
+        {
+            int pendingId = _pendingRotateKickClientId.Value;
+            if (!IsClientConnected(client, pendingId))
+            {
+                _slotRotator.RecordLeave(pendingId);
+                ClearPendingRotateKick();
+                return;
+            }
+
+            if (_pendingRotateKickDueUtc.HasValue && nowUtc >= _pendingRotateKickDueUtc.Value)
+            {
+                ExecuteRotateKick(client, pendingId);
+            }
+            return;
+        }
+
+        _slotRotator.PruneMissing(id => IsClientConnected(client, id));
 
         int maxPlayers = 15;
         try
@@ -386,15 +488,51 @@ public sealed class BeaconController : IDisposable
         if (!targetId.HasValue)
             return;
 
-        if ((nowUtc - _lastRotateNoticeUtc).TotalSeconds >= 20.0 && !IsPaused)
+        bool shouldSendNotice = !IsPaused && (nowUtc - _lastRotateNoticeUtc).TotalSeconds >= 20.0;
+        if (shouldSendNotice)
         {
             _lastRotateNoticeUtc = nowUtc;
-            _chatLimiter.Enqueue("Rotating lobby slots so new players can see the modded code. Thank you!");
+            _chatLimiter.Enqueue(RotateNoticeMessage);
+            _pendingRotateKickClientId = targetId.Value;
+            _waitingForRotateNoticeSend = true;
+            _pendingRotateKickDueUtc = nowUtc.AddSeconds(RotateKickMaxWaitSeconds);
+            return;
         }
 
-        _slotRotator.RecordLeave(targetId.Value);
-        client.KickPlayer(targetId.Value, false);
-        _logInfo($"Rotated out oldest remote clientId={targetId.Value} (never banned).");
+        ExecuteRotateKick(client, targetId.Value);
+    }
+
+    private void ExecuteRotateKick(AmongUsClient client, int targetId)
+    {
+        ClearPendingRotateKick();
+        _slotRotator.RecordLeave(targetId);
+        if (!IsClientConnected(client, targetId))
+            return;
+
+        client.KickPlayer(targetId, false);
+        _logInfo($"Rotated out oldest remote clientId={targetId} (never banned).");
+    }
+
+    private void ClearPendingRotateKick()
+    {
+        _pendingRotateKickClientId = null;
+        _pendingRotateKickDueUtc = null;
+        _waitingForRotateNoticeSend = false;
+    }
+
+    private static bool IsClientConnected(AmongUsClient client, int clientId)
+    {
+        var list = client.allClients;
+        if (list == null)
+            return false;
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            var entry = list[i];
+            if (entry != null && entry.Id == clientId)
+                return true;
+        }
+        return false;
     }
 
     private void DrainChatQueue(DateTimeOffset nowUtc)
@@ -407,20 +545,33 @@ public sealed class BeaconController : IDisposable
         {
             if (CurrentState.HasValidRoomCode)
                 _lastAnnouncedCode = CurrentState.RoomCode;
+
             local.RpcSendChat(msg);
+
+            if (_waitingForRotateNoticeSend && string.Equals(msg, RotateNoticeMessage, StringComparison.Ordinal))
+            {
+                _waitingForRotateNoticeSend = false;
+                _pendingRotateKickDueUtc = nowUtc.AddSeconds(RotateKickDelayAfterNoticeSeconds);
+            }
         }
     }
 
-    private void TryTriggerRehost()
+    private void TryTriggerRehost(DateTimeOffset nowUtc)
     {
         try
         {
             if (AmongUsClient.Instance != null && AmongUsClient.Instance.AmConnected)
+            {
+                _rehostPlanner.CancelPending();
                 return;
+            }
 
             var ps = PSManager.Instance;
             if (ps == null)
+            {
+                ScheduleNextRetryAfterFailure(nowUtc, "PSManager.Instance was null");
                 return;
+            }
 
             GameModes mode = GameModes.Normal;
             try
@@ -433,13 +584,21 @@ public sealed class BeaconController : IDisposable
                 mode = GameModes.Normal;
             }
 
-            _logInfo($"Auto-rehosting vanilla beacon lobby (attempt {_rehostPlanner.ConsecutiveRetries})...");
+            _logInfo($"Auto-rehosting vanilla beacon lobby (attempt {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries})...");
             ps.CreateGame(mode);
         }
         catch (Exception ex)
         {
-            _logError($"Auto-rehost failed: {ex.Message}");
+            ScheduleNextRetryAfterFailure(nowUtc, ex.Message);
         }
+    }
+
+    private void ScheduleNextRetryAfterFailure(DateTimeOffset nowUtc, string reason)
+    {
+        if (_rehostPlanner.NotifyAttemptFailed(nowUtc))
+            _logError($"Auto-rehost failed ({reason}); scheduled retry {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries}.");
+        else
+            _logError($"Auto-rehost failed ({reason}) and reached max consecutive retries ({RehostBackoffPlanner.MaxConsecutiveRetries}); stopping.");
     }
 
     private string BuildFormattedMessage(DateTimeOffset nowUtc) =>

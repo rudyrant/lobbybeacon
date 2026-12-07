@@ -72,6 +72,23 @@ public sealed record BeaconState
             return BeaconStatus.Closed;
         return normalized;
     }
+
+    public static bool ShouldAcceptIncoming(BeaconState? current, BeaconState incoming)
+    {
+        if (current is null || current.UpdatedUtc == default)
+            return true;
+
+        if (incoming.UpdatedUtc == default)
+            return false;
+
+        if (incoming.UpdatedUtc > current.UpdatedUtc)
+            return true;
+
+        if (incoming.UpdatedUtc < current.UpdatedUtc)
+            return false;
+
+        return incoming.Seq > current.Seq;
+    }
 }
 
 public static class BeaconStateJson

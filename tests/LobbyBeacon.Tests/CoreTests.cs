@@ -249,6 +249,99 @@ public sealed class CommandParserAndPlannerTests
     }
 
     [Fact]
+    public void RehostBackoffPlanner_RetriesAfterFailureAndDetectsTimeout()
+    {
+        var planner = new RehostBackoffPlanner(new Random(7));
+        var t0 = new DateTimeOffset(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
+
+        Assert.True(planner.NotifyAttemptFailed(t0));
+        Assert.Equal(1, planner.ConsecutiveRetries);
+        Assert.True(planner.PollDue(t0.AddSeconds(11)));
+        Assert.True(planner.IsAttemptInFlight);
+        Assert.False(planner.IsAttemptTimedOut(t0.AddSeconds(25)));
+        Assert.True(planner.IsAttemptTimedOut(t0.AddSeconds(31)));
+
+        // Timeout or async failure schedules attempt 2..5
+        for (int attempt = 2; attempt <= 5; attempt++)
+        {
+            Assert.True(planner.NotifyAttemptFailed(t0.AddSeconds(31 + attempt * 20)));
+            Assert.Equal(attempt, planner.ConsecutiveRetries);
+            Assert.True(planner.PollDue(t0.AddSeconds(42 + attempt * 20)));
+        }
+
+        // 6th failure stops retrying
+        Assert.False(planner.NotifyAttemptFailed(t0.AddSeconds(200)));
+        planner.Reset();
+        Assert.Equal(0, planner.ConsecutiveRetries);
+        Assert.False(planner.IsPending);
+        Assert.False(planner.IsAttemptInFlight);
+    }
+
+    [Theory]
+    [InlineData(0, false)]   // ExitGame
+    [InlineData(208, false)] // IntentionalLeaving
+    [InlineData(16, false)]  // Destroy
+    [InlineData(6, false)]   // Banned
+    [InlineData(10, false)]  // Hacking
+    [InlineData(115, false)] // DuplicateConnectionDetected
+    [InlineData(104, true)]  // LobbyInactivity
+    [InlineData(105, true)]  // MatchmakerInactivity
+    [InlineData(116, true)]  // TooManyRequests
+    [InlineData(215, true)]  // ClientTimeout
+    [InlineData(17, true)]   // Error
+    [InlineData(255, true)]  // Unknown
+    public void RehostPolicy_FiltersVoluntaryAndFatalDisconnects(int reasonCode, bool expected)
+    {
+        Assert.Equal(expected, RehostPolicy.ShouldAutoRehost(reasonCode));
+    }
+
+    [Fact]
+    public void BeaconState_ShouldAcceptIncoming_RejectsStaleFileOverNewerHttpAndHandlesRestart()
+    {
+        var t0 = new DateTimeOffset(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
+        var newer = new BeaconState { RoomCode = "NEWCOD", Status = BeaconStatus.InLobby, UpdatedUtc = t0.AddSeconds(10), Seq = 5 };
+        var staleFile = new BeaconState { RoomCode = "OLDCOD", Status = BeaconStatus.InLobby, UpdatedUtc = t0, Seq = 99 };
+        var restartedPublisher = new BeaconState { RoomCode = "RSTCOD", Status = BeaconStatus.InLobby, UpdatedUtc = t0.AddSeconds(12), Seq = 1 };
+        var sameTimeHigherSeq = new BeaconState { RoomCode = "SEQCOD", Status = BeaconStatus.InGame, UpdatedUtc = t0.AddSeconds(10), Seq = 6 };
+        var sameTimeSameSeq = new BeaconState { RoomCode = "DUPCOD", Status = BeaconStatus.InGame, UpdatedUtc = t0.AddSeconds(10), Seq = 5 };
+
+        Assert.True(BeaconState.ShouldAcceptIncoming(null, staleFile));
+        Assert.False(BeaconState.ShouldAcceptIncoming(newer, staleFile));
+        Assert.True(BeaconState.ShouldAcceptIncoming(newer, restartedPublisher));
+        Assert.True(BeaconState.ShouldAcceptIncoming(newer, sameTimeHigherSeq));
+        Assert.False(BeaconState.ShouldAcceptIncoming(newer, sameTimeSameSeq));
+    }
+
+    [Fact]
+    public void SlotRotationPlanner_PruneMissingRemovesStaleClients()
+    {
+        var planner = new SlotRotationPlanner();
+        var t0 = new DateTimeOffset(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
+        planner.RecordJoin(101, t0);
+        planner.RecordJoin(102, t0.AddSeconds(5));
+
+        planner.PruneMissing(id => id == 102);
+        Assert.Equal(1, planner.TrackedCount);
+        Assert.Equal(102, planner.SelectRotationTarget(14, 15, 45, t0.AddSeconds(60)));
+    }
+
+    [Fact]
+    public void ChatSchedulers_AllowRuntimeIntervalUpdatesWithClamping()
+    {
+        var limiter = new ChatRateLimiter(4.0);
+        limiter.UpdateMinInterval(1.0);
+        Assert.Equal(3.2, limiter.MinIntervalSeconds, 3);
+        limiter.UpdateMinInterval(5.5);
+        Assert.Equal(5.5, limiter.MinIntervalSeconds, 3);
+
+        var debouncer = new JoinBurstDebouncer(3.5);
+        debouncer.UpdateDelay(0.1);
+        Assert.Equal(0.5, debouncer.DelaySeconds, 3);
+        debouncer.UpdateDelay(6.0);
+        Assert.Equal(6.0, debouncer.DelaySeconds, 3);
+    }
+
+    [Fact]
     public void RegionHelper_DetectsMismatchAndMatchesAliases()
     {
         Assert.False(RegionHelper.IsMismatch("North America", "NA"));

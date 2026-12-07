@@ -7,10 +7,22 @@ namespace LobbyBeacon.UI;
 
 public sealed class BeaconOverlay
 {
+    private const float WindowWidth = 310f;
+    private const float PillWidth = 150f;
+    private const float PillHeight = 32f;
+
     private readonly BeaconConfig _config;
     private Rect _windowRect;
     private Rect _pillRect;
     private bool _initialized;
+    private int _lastScreenWidth;
+    private int _lastScreenHeight;
+
+    // Cached IL2CPP delegate & layout options avoid per-frame managed->native delegate allocations in OnGUI.
+    private GUI.WindowFunction? _windowDelegate;
+    private GUILayoutOption[]? _windowOptions;
+    private PublisherController? _drawPublisher;
+    private BeaconController? _drawBeacon;
 
     public bool IsExpanded { get; set; }
 
@@ -30,7 +42,7 @@ public sealed class BeaconOverlay
 
         try
         {
-            EnsureRects(scale);
+            EnsureAndClampRects(scale);
 
             if (!IsExpanded)
             {
@@ -51,33 +63,65 @@ public sealed class BeaconOverlay
                 return;
             }
 
-            _windowRect = GUI.Window(47821, _windowRect, (GUI.WindowFunction)((int id) =>
-            {
-                DrawWindowContents(publisher, beacon);
-                GUI.DragWindow(new Rect(0, 0, _windowRect.width, 26f));
-            }), "LobbyBeacon v1.0.0");
+            _drawPublisher = publisher;
+            _drawBeacon = beacon;
+            _windowDelegate ??= (GUI.WindowFunction)(Action<int>)DrawWindowCallback;
+            _windowOptions ??= new[] { GUILayout.Width(WindowWidth) };
+
+            // Reset height to 0 so GUILayout.Window auto-fits both normal and REGION MISMATCH layouts without clipping.
+            var layoutRect = new Rect(_windowRect.x, _windowRect.y, WindowWidth, 0f);
+            _windowRect = GUILayout.Window(47821, layoutRect, _windowDelegate, "LobbyBeacon v1.0.0", _windowOptions);
+            ClampRectToScreen(ref _windowRect, scale);
         }
         finally
         {
+            _drawPublisher = null;
+            _drawBeacon = null;
             GUI.matrix = prevMatrix;
         }
     }
 
-    private void EnsureRects(float scale)
+    private void DrawWindowCallback(int id)
     {
-        if (_initialized)
+        DrawWindowContents(_drawPublisher, _drawBeacon);
+        GUI.DragWindow(new Rect(0f, 0f, WindowWidth, 26f));
+    }
+
+    private void EnsureAndClampRects(float scale)
+    {
+        int sw = Screen.width;
+        int sh = Screen.height;
+
+        if (!_initialized)
+        {
+            _initialized = true;
+            float startX = OperatingSystem.IsAndroid() ? 48f : 14f;
+            float startY = 14f;
+            _pillRect = new Rect(startX, startY, PillWidth, PillHeight);
+            _windowRect = new Rect(startX, startY, WindowWidth, 250f);
+            _lastScreenWidth = sw;
+            _lastScreenHeight = sh;
+            ClampRectToScreen(ref _pillRect, scale);
+            ClampRectToScreen(ref _windowRect, scale);
             return;
+        }
 
-        _initialized = true;
-        float startX = OperatingSystem.IsAndroid() ? 48f : 14f;
-        float startY = 14f;
-        _pillRect = new Rect(startX, startY, 150f, 32f);
-        _windowRect = new Rect(startX, startY, 310f, 250f);
+        if (sw != _lastScreenWidth || sh != _lastScreenHeight)
+        {
+            _lastScreenWidth = sw;
+            _lastScreenHeight = sh;
+            ClampRectToScreen(ref _pillRect, scale);
+            ClampRectToScreen(ref _windowRect, scale);
+        }
+    }
 
+    private static void ClampRectToScreen(ref Rect rect, float scale)
+    {
         float maxW = Screen.width / scale;
         float maxH = Screen.height / scale;
-        _windowRect.x = Mathf.Clamp(_windowRect.x, 4f, Math.Max(4f, maxW - _windowRect.width - 4f));
-        _windowRect.y = Mathf.Clamp(_windowRect.y, 4f, Math.Max(4f, maxH - _windowRect.height - 4f));
+        float height = rect.height > 0f ? rect.height : 120f;
+        rect.x = Mathf.Clamp(rect.x, 4f, Math.Max(4f, maxW - rect.width - 4f));
+        rect.y = Mathf.Clamp(rect.y, 4f, Math.Max(4f, maxH - height - 4f));
     }
 
     private void DrawWindowContents(PublisherController? publisher, BeaconController? beacon)
@@ -105,9 +149,12 @@ public sealed class BeaconOverlay
         GUILayout.EndHorizontal();
 
         string code = s.HasValidRoomCode ? s.RoomCode : "------";
+        double age = publisher.SecondsSinceLastPublish(now);
+        string syncText = age >= 0 ? $"{publisher.LastSyncInfo} ({(int)age}s ago)" : publisher.LastSyncInfo;
+
         GUILayout.Label($"Code: <b>{code}</b> | Status: {s.Status}");
         GUILayout.Label($"Players: {s.Players}/{s.MaxPlayers} | Region: {SafeText(s.Region)}");
-        GUILayout.Label($"Map: {SafeText(s.Map)} | Sync: {publisher.LastSyncInfo}");
+        GUILayout.Label($"Map: {SafeText(s.Map)} | Sync: {syncText}");
         if (!string.IsNullOrEmpty(publisher.LastCopyNotice))
             GUILayout.Label($"<i>{publisher.LastCopyNotice}</i>");
 
@@ -143,11 +190,13 @@ public sealed class BeaconOverlay
         string code = s.HasValidRoomCode ? s.RoomCode : "------";
         GUILayout.Label($"Target: <b>{code}</b> | Status: {effectiveStatus}");
         GUILayout.Label($"EHR Players: {s.Players}/{s.MaxPlayers} | Region: {SafeText(s.Region)}");
-        GUILayout.Label($"Sync: {beacon.GetSyncSourceDescription(now)} | HTTP: {(beacon.IsHttpListening ? $":{beacon.HttpListenPort}" : "Off")}");
+        GUILayout.Label($"Sync: {beacon.GetSyncSourceDescription(now)} | HTTP: {beacon.HttpStatusLabel}");
 
-        string uptime = FormatMmSs(beacon.LobbyUptimeSeconds);
+        string uptimeText = beacon.IsHostingBeaconLobby
+            ? $"{FormatMmSs(beacon.LobbyUptimeSeconds)} / {FormatMmSs(beacon.MaxLobbySeconds)}"
+            : "Not in lobby";
         double cd = beacon.NextChatCooldownSeconds;
-        GUILayout.Label($"Uptime: {uptime} / 10m 00s | Chat CD: {cd:0.0}s (Q:{beacon.QueuedChatCount})");
+        GUILayout.Label($"Uptime: {uptimeText} | Chat CD: {cd:0.0}s (Q:{beacon.QueuedChatCount})");
 
         GUILayout.Space(4f);
         GUILayout.BeginHorizontal();

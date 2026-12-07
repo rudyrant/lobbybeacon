@@ -5,6 +5,7 @@ using HarmonyLib;
 using Il2CppInterop.Runtime.Injection;
 using LobbyBeacon.Config;
 using LobbyBeacon.Modes;
+using LobbyBeacon.Patches;
 using LobbyBeacon.UI;
 using UnityEngine;
 
@@ -28,6 +29,15 @@ public sealed class Plugin : BasePlugin
 
     private Harmony? _harmony;
 
+    internal static void PostToMainThread(Action action)
+    {
+        var runner = Runner;
+        if (runner != null)
+            runner.EnqueueMainThread(action);
+        else
+            action();
+    }
+
     public override void Load()
     {
         Log = base.Log;
@@ -41,34 +51,39 @@ public sealed class Plugin : BasePlugin
             _ => hasEhr ? PluginRunMode.Publisher : PluginRunMode.Beacon
         };
 
-        Overlay = new BeaconOverlay(Config);
-
-        if (resolvedMode == PluginRunMode.Publisher)
-        {
-            Publisher = new PublisherController(
-                Config,
-                msg => Log.LogInfo(msg),
-                msg => Log.LogError(msg));
-            Log.LogInfo($"LobbyBeacon v{PluginVersion} started in PUBLISHER mode (EHR detected={hasEhr}).");
-        }
-        else
-        {
-            Beacon = new BeaconController(
-                Config,
-                msg => Log.LogInfo(msg),
-                msg => Log.LogError(msg),
-                () => Overlay?.Toggle());
-            Log.LogInfo($"LobbyBeacon v{PluginVersion} started in BEACON mode (EHR detected={hasEhr}).");
-        }
-
         ClassInjector.RegisterTypeInIl2Cpp<BeaconRunner>();
         var runnerGo = new GameObject("LobbyBeaconRunner");
         UnityEngine.Object.DontDestroyOnLoad(runnerGo);
         runnerGo.hideFlags = HideFlags.HideAndDontSave;
         Runner = runnerGo.AddComponent<BeaconRunner>();
 
+        Overlay = new BeaconOverlay(Config);
+
+        Action<string> safeLogInfo = msg => PostToMainThread(() => Log.LogInfo(msg));
+        Action<string> safeLogError = msg => PostToMainThread(() => Log.LogError(msg));
+
         _harmony = new Harmony(PluginGuid);
-        _harmony.PatchAll();
+        _harmony.CreateClassProcessor(typeof(CommonLifecyclePatches)).Patch();
+
+        if (resolvedMode == PluginRunMode.Publisher)
+        {
+            Publisher = new PublisherController(
+                Config,
+                safeLogInfo,
+                safeLogError);
+            _harmony.CreateClassProcessor(typeof(PublisherLifecyclePatches)).Patch();
+            Log.LogInfo($"LobbyBeacon v{PluginVersion} started in PUBLISHER mode (EHR detected={hasEhr}).");
+        }
+        else
+        {
+            Beacon = new BeaconController(
+                Config,
+                safeLogInfo,
+                safeLogError,
+                () => Overlay?.Toggle());
+            _harmony.CreateClassProcessor(typeof(BeaconChatPatches)).Patch();
+            Log.LogInfo($"LobbyBeacon v{PluginVersion} started in BEACON mode (EHR detected={hasEhr}).");
+        }
     }
 
     public override bool Unload()

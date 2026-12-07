@@ -1,60 +1,103 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using LobbyBeacon.Core;
 
 namespace LobbyBeacon.Sync;
 
-public static class HttpPushClient
+public sealed class HttpPushQueue
 {
-    private static readonly HttpClient Client = new()
+    private readonly record struct PushJob(string Url, BeaconState State, string Token, Action<string>? OnError);
+
+    private readonly HttpClient _client;
+    private readonly object _syncRoot = new();
+    private PushJob? _pending;
+    private bool _workerActive;
+
+    public HttpPushQueue(HttpClient? client = null)
     {
-        Timeout = TimeSpan.FromSeconds(3)
-    };
+        _client = client ?? new HttpClient
+        {
+            Timeout = TimeSpan.FromSeconds(3)
+        };
+    }
 
-    private static int _inFlight;
-
-    public static void PushInBackground(string url, BeaconState state, string token, Action<string>? onError = null)
+    public void Enqueue(string url, BeaconState state, string token, Action<string>? onError = null)
     {
         if (string.IsNullOrWhiteSpace(url))
             return;
 
-        // Avoid piling up concurrent HTTP tasks if the target is unreachable.
-        if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
-            return;
-
-        _ = Task.Run(async () =>
+        bool startWorker = false;
+        lock (_syncRoot)
         {
+            // Coalesce concurrent updates so the newest state (e.g., InGame or Closed) is never dropped.
+            _pending = new PushJob(url, state, token ?? "", onError);
+            if (!_workerActive)
+            {
+                _workerActive = true;
+                startWorker = true;
+            }
+        }
+
+        if (startWorker)
+            _ = Task.Run(DrainLoopAsync);
+    }
+
+    private async Task DrainLoopAsync()
+    {
+        while (true)
+        {
+            PushJob job;
+            lock (_syncRoot)
+            {
+                if (_pending is null)
+                {
+                    _workerActive = false;
+                    return;
+                }
+                job = _pending.Value;
+                _pending = null;
+            }
+
             try
             {
-                string json = BeaconStateJson.Serialize(state);
-                using var req = new HttpRequestMessage(HttpMethod.Post, url);
+                string json = BeaconStateJson.Serialize(job.State);
+                using var req = new HttpRequestMessage(HttpMethod.Post, job.Url);
                 req.Content = new StringContent(json, Encoding.UTF8, "application/json");
-                if (!string.IsNullOrEmpty(token))
-                    req.Headers.TryAddWithoutValidation("X-Beacon-Token", token);
+                if (!string.IsNullOrEmpty(job.Token))
+                    req.Headers.TryAddWithoutValidation("X-Beacon-Token", job.Token);
 
-                using var resp = await Client.SendAsync(req).ConfigureAwait(false);
+                using var resp = await _client.SendAsync(req).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode)
-                    onError?.Invoke($"HTTP push returned {(int)resp.StatusCode} {resp.ReasonPhrase}");
+                    job.OnError?.Invoke($"HTTP push returned {(int)resp.StatusCode} {resp.ReasonPhrase}");
             }
             catch (Exception ex)
             {
-                onError?.Invoke($"HTTP push failed: {ex.Message}");
+                job.OnError?.Invoke($"HTTP push failed: {ex.Message}");
             }
-            finally
-            {
-                Interlocked.Exchange(ref _inFlight, 0);
-            }
-        });
+        }
     }
+}
+
+public static class HttpPushClient
+{
+    private static readonly HttpPushQueue DefaultQueue = new();
+
+    public static void PushInBackground(string url, BeaconState state, string token, Action<string>? onError = null) =>
+        DefaultQueue.Enqueue(url, state, token, onError);
 }
 
 public sealed class EmbeddedHttpServer : IDisposable
 {
     private const int MaxBodyBytes = 16 * 1024;
+    private const int MaxConcurrentRequests = 8;
+    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(3);
 
     private readonly ConcurrentQueue<BeaconState> _incoming = new();
+    private readonly SemaphoreSlim _requestSlots = new(MaxConcurrentRequests, MaxConcurrentRequests);
     private readonly string _token;
+    private readonly bool _allowLan;
     private readonly Action<string> _logInfo;
     private readonly Action<string> _logError;
 
@@ -62,15 +105,18 @@ public sealed class EmbeddedHttpServer : IDisposable
     private Thread? _thread;
     private volatile bool _running;
 
-    public EmbeddedHttpServer(string token, Action<string> logInfo, Action<string> logError)
+    public EmbeddedHttpServer(string token, Action<string> logInfo, Action<string> logError, bool allowLan = false)
     {
         _token = token ?? "";
+        _allowLan = allowLan;
         _logInfo = logInfo;
         _logError = logError;
     }
 
     public bool IsListening { get; private set; }
     public int Port { get; private set; }
+    public string BoundPrefix { get; private set; } = "";
+    public bool IsLoopbackOnly { get; private set; } = true;
 
     public void Start(int port)
     {
@@ -78,22 +124,24 @@ public sealed class EmbeddedHttpServer : IDisposable
             return;
 
         Port = port;
-        string[] prefixesToTry =
-        {
-            $"http://*:{port}/",
-            $"http://127.0.0.1:{port}/"
-        };
+        bool tryWildcard = _allowLan || !string.IsNullOrEmpty(_token);
+        string[] prefixesToTry = tryWildcard
+            ? new[] { $"http://*:{port}/", $"http://127.0.0.1:{port}/" }
+            : new[] { $"http://127.0.0.1:{port}/" };
 
         foreach (string prefix in prefixesToTry)
         {
+            HttpListener? candidate = null;
             try
             {
-                var candidate = new HttpListener();
+                candidate = new HttpListener();
                 candidate.Prefixes.Add(prefix);
                 candidate.Start();
                 _listener = candidate;
                 _running = true;
                 IsListening = true;
+                BoundPrefix = prefix;
+                IsLoopbackOnly = prefix.Contains("127.0.0.1", StringComparison.Ordinal);
                 _thread = new Thread(ListenLoop)
                 {
                     Name = "LobbyBeacon-HttpListener",
@@ -105,6 +153,14 @@ public sealed class EmbeddedHttpServer : IDisposable
             }
             catch (Exception ex)
             {
+                try
+                {
+                    candidate?.Close();
+                }
+                catch
+                {
+                    // Ignore cleanup error for failed prefix candidate.
+                }
                 _logError($"HTTP listener failed to bind {prefix}: {ex.Message}");
             }
         }
@@ -136,11 +192,24 @@ public sealed class EmbeddedHttpServer : IDisposable
                 continue;
             }
 
-            HandleContext(ctx);
+            if (!_requestSlots.Wait(0))
+            {
+                try
+                {
+                    WriteResponse(ctx.Response, 503, "{\"error\":\"busy\"}");
+                }
+                catch
+                {
+                    // Ignore response failure.
+                }
+                continue;
+            }
+
+            _ = Task.Run(() => HandleContextAsync(ctx));
         }
     }
 
-    private void HandleContext(HttpListenerContext ctx)
+    private async Task HandleContextAsync(HttpListenerContext ctx)
     {
         try
         {
@@ -150,7 +219,7 @@ public sealed class EmbeddedHttpServer : IDisposable
             if (!string.IsNullOrEmpty(_token))
             {
                 string? provided = req.Headers["X-Beacon-Token"];
-                if (!string.Equals(provided, _token, StringComparison.Ordinal))
+                if (!TokensMatch(provided, _token))
                 {
                     WriteResponse(resp, 401, "{\"error\":\"unauthorized\"}");
                     return;
@@ -178,7 +247,18 @@ public sealed class EmbeddedHttpServer : IDisposable
                 return;
             }
 
-            string body = ReadBodyLimited(req.InputStream, req.ContentEncoding ?? Encoding.UTF8);
+            var (body, tooLarge, timedOut) = await ReadBodyLimitedAsync(req.InputStream, req.ContentEncoding ?? Encoding.UTF8).ConfigureAwait(false);
+            if (timedOut)
+            {
+                WriteResponse(resp, 408, "{\"error\":\"request_timeout\"}");
+                return;
+            }
+            if (tooLarge)
+            {
+                WriteResponse(resp, 413, "{\"error\":\"payload_too_large\"}");
+                return;
+            }
+
             if (!BeaconStateJson.TryDeserialize(body, out var state) || state is null)
             {
                 WriteResponse(resp, 400, "{\"error\":\"invalid_json\"}");
@@ -200,22 +280,45 @@ public sealed class EmbeddedHttpServer : IDisposable
                 // Ignore response failure.
             }
         }
+        finally
+        {
+            _requestSlots.Release();
+        }
     }
 
-    private static string ReadBodyLimited(Stream stream, Encoding encoding)
+    private static bool TokensMatch(string? provided, string expected)
     {
+        if (string.IsNullOrEmpty(provided))
+            return false;
+
+        byte[] a = Encoding.UTF8.GetBytes(provided);
+        byte[] b = Encoding.UTF8.GetBytes(expected);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    private static async Task<(string Body, bool TooLarge, bool TimedOut)> ReadBodyLimitedAsync(Stream stream, Encoding encoding)
+    {
+        using var cts = new CancellationTokenSource(ReadTimeout);
         using var ms = new MemoryStream();
         byte[] buffer = new byte[2048];
         int total = 0;
-        int read;
-        while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+
+        try
         {
-            total += read;
-            if (total > MaxBodyBytes)
-                return string.Empty;
-            ms.Write(buffer, 0, read);
+            int read;
+            while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cts.Token).ConfigureAwait(false)) > 0)
+            {
+                total += read;
+                if (total > MaxBodyBytes)
+                    return (string.Empty, true, false);
+                ms.Write(buffer, 0, read);
+            }
+            return (encoding.GetString(ms.ToArray()), false, false);
         }
-        return encoding.GetString(ms.ToArray());
+        catch (OperationCanceledException)
+        {
+            return (string.Empty, false, true);
+        }
     }
 
     private static void WriteResponse(HttpListenerResponse resp, int statusCode, string json)

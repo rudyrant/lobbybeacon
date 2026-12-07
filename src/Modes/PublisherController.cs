@@ -18,6 +18,7 @@ public sealed class PublisherController
 
     private long _seq;
     private string _currentStatus = BeaconStatus.Closed;
+    private bool _inEndGameSummary;
     private DateTimeOffset? _debouncedPublishAtUtc;
     private DateTimeOffset _lastPublishUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastHeartbeatUtc = DateTimeOffset.MinValue;
@@ -39,10 +40,21 @@ public sealed class PublisherController
     public string LastSyncInfo { get; private set; } = "Not published yet";
     public string LastCopyNotice { get; private set; } = "";
 
+    public void OnGameJoined()
+    {
+        if (!IsOnlineHost(out _))
+            return;
+        _inEndGameSummary = false;
+        if (_currentStatus == BeaconStatus.Closed)
+            _currentStatus = ResolveLiveHostStatus();
+        _debouncedPublishAtUtc = DateTimeOffset.UtcNow.AddSeconds(PlayerDebounceSeconds);
+    }
+
     public void OnLobbyStart()
     {
         if (!IsOnlineHost(out _))
             return;
+        _inEndGameSummary = false;
         _currentStatus = BeaconStatus.InLobby;
         _debouncedPublishAtUtc = null;
         PublishSnapshot(BeaconStatus.InLobby);
@@ -52,6 +64,8 @@ public sealed class PublisherController
     {
         if (!IsOnlineHost(out _))
             return;
+        if (_currentStatus == BeaconStatus.Closed)
+            _currentStatus = ResolveLiveHostStatus();
         _debouncedPublishAtUtc = DateTimeOffset.UtcNow.AddSeconds(PlayerDebounceSeconds);
     }
 
@@ -59,6 +73,7 @@ public sealed class PublisherController
     {
         if (!IsOnlineHost(out _))
             return;
+        _inEndGameSummary = false;
         _currentStatus = BeaconStatus.InGame;
         _debouncedPublishAtUtc = null;
         PublishSnapshot(BeaconStatus.InGame);
@@ -68,6 +83,7 @@ public sealed class PublisherController
     {
         if (!IsOnlineHost(out _))
             return;
+        _inEndGameSummary = true;
         _currentStatus = BeaconStatus.InLobby;
         _debouncedPublishAtUtc = null;
         PublishSnapshot(BeaconStatus.InLobby);
@@ -75,6 +91,7 @@ public sealed class PublisherController
 
     public void OnDisconnected()
     {
+        _inEndGameSummary = false;
         _currentStatus = BeaconStatus.Closed;
         _debouncedPublishAtUtc = null;
         PublishClosedState();
@@ -84,7 +101,7 @@ public sealed class PublisherController
     {
         if (IsOnlineHost(out _))
         {
-            string status = ShipStatus.Instance != null ? BeaconStatus.InGame : BeaconStatus.InLobby;
+            string status = ResolveLiveHostStatus();
             _currentStatus = status;
             PublishSnapshot(status);
         }
@@ -100,7 +117,11 @@ public sealed class PublisherController
         {
             _debouncedPublishAtUtc = null;
             if (IsOnlineHost(out _))
-                PublishSnapshot(_currentStatus);
+            {
+                string status = _currentStatus == BeaconStatus.Closed ? ResolveLiveHostStatus() : _currentStatus;
+                _currentStatus = status;
+                PublishSnapshot(status);
+            }
         }
 
         if ((nowUtc - _lastHeartbeatUtc).TotalSeconds >= HeartbeatSeconds)
@@ -108,7 +129,7 @@ public sealed class PublisherController
             _lastHeartbeatUtc = nowUtc;
             if (IsOnlineHost(out _))
             {
-                string status = ShipStatus.Instance != null ? BeaconStatus.InGame : BeaconStatus.InLobby;
+                string status = ResolveLiveHostStatus();
                 _currentStatus = status;
                 PublishSnapshot(status);
             }
@@ -128,6 +149,13 @@ public sealed class PublisherController
         LastCopyNotice = $"Copied {CurrentState.RoomCode}";
         _logInfo($"Copied invite to clipboard: {invite}");
         return true;
+    }
+
+    private string ResolveLiveHostStatus()
+    {
+        if (_inEndGameSummary)
+            return BeaconStatus.InLobby;
+        return ShipStatus.Instance != null ? BeaconStatus.InGame : BeaconStatus.InLobby;
     }
 
     private static bool IsOnlineHost(out AmongUsClient? client)

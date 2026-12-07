@@ -24,7 +24,7 @@ Because `+25` host-authority modded lobbies are excluded from vanilla *Find Game
 2. **Dual App AU Launcher (Vanilla Beacon):**
    - Keep EHR **disabled/not installed** in the Dual App instance, and import & enable `LobbyBeacon.dll`.
    - `LobbyBeacon` auto-detects no EHR and starts in **`Beacon`** mode.
-   - Android builds automatically default `HttpListenPort = 47821`, receiving state directly over `127.0.0.1` from your primary instance.
+   - Android builds automatically default `HttpListenPort = 47821` with `AllowLanHttp = false` (binding strictly to `127.0.0.1` so it is not exposed on Wi-Fi unless you set a `Token` or enable `AllowLanHttp = true`), receiving state directly over loopback from your primary instance.
 3. **Touch HUD:**
    - Tap `[LB: ...]` pill in the top-left corner to expand/collapse the HUD (keyboard `F8` also works).
    - Use **Copy Invite** (`F9`), **Pause/Resume**, **Send Now**, and quick toggles for **AutoPub**, **Rotate**, and **Rehost**.

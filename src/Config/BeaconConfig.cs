@@ -24,6 +24,7 @@ public sealed class BeaconConfig
     public ConfigEntry<string> StateFilePath { get; }
     public ConfigEntry<string> PushUrl { get; }
     public ConfigEntry<int> HttpListenPort { get; }
+    public ConfigEntry<bool> AllowLanHttp { get; }
     public ConfigEntry<string> Token { get; }
     public ConfigEntry<int> StaleSeconds { get; }
 
@@ -99,6 +100,12 @@ public sealed class BeaconConfig
             "HttpListenPort",
             defaultListenPort,
             "Beacon embedded HTTP listener port for POST /update (0 disables; 47821 default on Android for Dual Apps).");
+
+        AllowLanHttp = config.Bind(
+            "Sync",
+            "AllowLanHttp",
+            !isAndroid,
+            "Allow embedded HTTP listener to bind all network interfaces (0.0.0.0) for LAN sync. False on Android by default so Dual Apps binds strictly to 127.0.0.1 unless a Token is set or AllowLanHttp is enabled.");
 
         Token = config.Bind(
             "Sync",

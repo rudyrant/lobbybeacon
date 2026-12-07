@@ -57,10 +57,10 @@ public sealed class Plugin : BasePlugin
         runnerGo.hideFlags = HideFlags.HideAndDontSave;
         Runner = runnerGo.AddComponent<BeaconRunner>();
 
-        Overlay = new BeaconOverlay(Config);
-
         Action<string> safeLogInfo = msg => PostToMainThread(() => Log.LogInfo(msg));
         Action<string> safeLogError = msg => PostToMainThread(() => Log.LogError(msg));
+
+        Overlay = new BeaconOverlay(Config, safeLogInfo);
 
         _harmony = new Harmony(PluginGuid);
         _harmony.CreateClassProcessor(typeof(CommonLifecyclePatches)).Patch();

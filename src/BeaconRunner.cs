@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Il2CppInterop.Runtime.Attributes;
 using UnityEngine;
 
 namespace LobbyBeacon;
@@ -9,6 +10,7 @@ public sealed class BeaconRunner : MonoBehaviour
 
     public BeaconRunner(IntPtr ptr) : base(ptr) { }
 
+    [HideFromIl2Cpp]
     public void EnqueueMainThread(Action action) => _mainThreadQueue.Enqueue(action);
 
     private void Update()

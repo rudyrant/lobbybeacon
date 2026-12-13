@@ -1,9 +1,13 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using AmongUs.Data;
 using AmongUs.GameOptions;
 using InnerNet;
 using LobbyBeacon.Config;
 using LobbyBeacon.Core;
 using LobbyBeacon.Sync;
+using UnityEngine.SceneManagement;
 
 namespace LobbyBeacon.Modes;
 
@@ -11,22 +15,41 @@ public sealed class BeaconController : IDisposable
 {
     private const double FilePollIntervalSeconds = 1.5;
     private const double ChatStatusPollIntervalSeconds = 0.5;
+    private const double StatusRefreshIntervalSeconds = 1;
+    private const double StatusFileWriteIntervalSeconds = 2;
     private const double AutoPublicDelaySeconds = 2.5;
-    private const double MaxLobbyLifetimeSeconds = 600.0;
-    private const double RotateKickDelayAfterNoticeSeconds = 1.5;
-    private const double RotateKickMaxWaitSeconds = 5.0;
-    private const string RotateNoticeMessage = "Rotating lobby slots so new players can see the modded code. Thank you!";
+    private const double HostRenameIntervalSeconds = 5;
+    private const double HostRenameDisconnectWindowSeconds = 15;
+    private const double AdaptiveMapSyncIntervalSeconds = 3;
+    private const int MaxLobbyLifetimeSeconds = 600;
+
+    private static readonly JsonSerializerOptions ConfigResponseOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
 
     private readonly BeaconConfig _config;
     private readonly Action<string> _logInfo;
     private readonly Action<string> _logError;
+    private readonly Action<string> _logWarning;
     private readonly Action _toggleHudCallback;
 
     private readonly ChatRateLimiter _chatLimiter;
     private readonly JoinBurstDebouncer _joinDebouncer;
     private readonly SlotRotationPlanner _slotRotator = new();
-    private readonly RehostBackoffPlanner _rehostPlanner = new();
+    private readonly LobbyHostingPlanner _hostingPlanner = new();
+    private readonly SpamModerationPolicy _spamPolicy = new();
+    private readonly BeaconConversionPlanner _conversionPlanner = new();
+    private readonly ConcurrentQueue<BeaconConfigUpdateRequest> _configUpdates = new();
+    private readonly LobbyTimerResetPlanner _timerReset = new();
     private readonly EmbeddedHttpServer _httpServer;
+    private readonly string? _statusFilePath;
+    private readonly long _processStartedTickMs = Environment.TickCount64;
+
+    private string _statusJson;
+    private Task? _statusFileWrite;
+    private DateTimeOffset _nextStatusRefreshUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _nextStatusFileWriteUtc = DateTimeOffset.MinValue;
 
     private DateTime _lastFileWriteUtc = DateTime.MinValue;
     private DateTimeOffset _nextFilePollUtc = DateTimeOffset.MinValue;
@@ -34,13 +57,16 @@ public sealed class BeaconController : IDisposable
     private DateTimeOffset? _autoPublicDueUtc;
     private DateTimeOffset _lobbyStartedUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastReminderUtc = DateTimeOffset.MinValue;
-    private DateTimeOffset _lastRotateNoticeUtc = DateTimeOffset.MinValue;
-
-    private int? _pendingRotateKickClientId;
-    private DateTimeOffset? _pendingRotateKickDueUtc;
-    private bool _waitingForRotateNoticeSend;
+    private DateTimeOffset _nextAdaptiveMapSyncUtc = DateTimeOffset.MinValue;
+    private BeaconConversionDecision _lastConversionDecision = new(
+        BeaconConversionPhase.TargetClosed, false, false, false, true, false, false, false, 35.0);
 
     private bool _autoPublicAttemptedThisLobby;
+    private bool _makeIntentionalRehostPublic;
+    private bool _liveRenameDisabledForSession;
+    private DateTimeOffset? _lastLiveRenameUtc;
+    private DateTimeOffset _nextLiveRenameUtc;
+    private string? _lastAppliedHostName;
     private bool _loggedFreeChatBlockThisLobby;
     private bool _wasActiveHostLobby;
     private string _lastAnnouncedCode = "";
@@ -52,26 +78,46 @@ public sealed class BeaconController : IDisposable
         BeaconConfig config,
         Action<string> logInfo,
         Action<string> logError,
-        Action toggleHudCallback)
+        Action toggleHudCallback,
+        Action<string>? logWarning = null)
     {
         _config = config;
         _logInfo = logInfo;
         _logError = logError;
+        _logWarning = logWarning ?? logError;
         _toggleHudCallback = toggleHudCallback;
 
         _chatLimiter = new ChatRateLimiter(config.EffectiveMinChatIntervalSeconds);
         _joinDebouncer = new JoinBurstDebouncer(config.JoinGreetingDelaySeconds.Value);
-        _httpServer = new EmbeddedHttpServer(
-            config.Token.Value,
-            logInfo,
-            logError,
-            allowLan: config.AllowLanHttp.Value);
-
         CurrentState = new BeaconState
         {
             ModName = config.ModName.Value,
             Status = BeaconStatus.Closed
         };
+        _statusFilePath = GetStatusFilePath();
+        _statusJson = new BeaconLobbyStatus
+        {
+            ChatStatus = ChatStatusSummary,
+            PreferredRegion = config.PreferredRegion.Value,
+            PreferredMap = config.PreferredMap.Value,
+            PreferredTag = config.PreferredLobbyTag.Value,
+            AutoRotate = config.AutoRotateWhenFull.Value,
+            AntiSpam = config.EnableAntiSpamModeration.Value,
+            ConversionPhase = _lastConversionDecision.PhaseKey,
+            BatchDrop = config.BatchDropEnabled.Value,
+            BatchTrigger = config.BatchTriggerPlayers.Value,
+            AdaptiveMap = config.AutoAdaptiveMap.Value,
+            ColdMap = config.ColdHostMap.Value,
+            Target = CurrentState,
+            UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+        }.ToJson();
+        _httpServer = new EmbeddedHttpServer(
+            config.Token.Value,
+            logInfo,
+            logError,
+            allowLan: config.AllowLanHttp.Value,
+            statusJsonProvider: () => Volatile.Read(ref _statusJson),
+            configHandler: AcceptConfigUpdate);
 
         if (config.HttpListenPort.Value > 0)
             _httpServer.Start(config.HttpListenPort.Value);
@@ -89,21 +135,32 @@ public sealed class BeaconController : IDisposable
                 ? $"127.0.0.1:{_httpServer.Port}"
                 : $"*:{_httpServer.Port}";
 
-    public bool IsHostingBeaconLobby =>
-        AmongUsClient.Instance != null
-        && AmongUsClient.Instance.AmHost
-        && AmongUsClient.Instance.NetworkMode == NetworkModes.OnlineGame
-        && LobbyBehaviour.Instance != null;
+    public bool IsHostingBeaconLobby
+    {
+        get
+        {
+            var client = AmongUsClient.Instance;
+            return client != null
+                && LobbyBehaviour.Instance != null
+                && client.NetworkMode == NetworkModes.OnlineGame
+                && client.AmHost;
+        }
+    }
 
-    public string LocalRegionName => ServerManager.Instance?.CurrentRegion?.Name ?? "";
+    public string LocalRegionName
+    {
+        get
+        {
+            var server = ServerManager.InstanceExists ? ServerManager.Instance : null;
+            return server != null ? server.CurrentRegion?.Name ?? "" : "";
+        }
+    }
 
     public bool IsRegionMismatch =>
         IsHostingBeaconLobby && RegionHelper.IsMismatch(LocalRegionName, CurrentState.Region);
 
     public double LobbyUptimeSeconds =>
-        IsHostingBeaconLobby && _lobbyStartedUtc != DateTimeOffset.MinValue
-            ? Math.Max(0, (DateTimeOffset.UtcNow - _lobbyStartedUtc).TotalSeconds)
-            : 0;
+        IsHostingBeaconLobby ? _timerReset.ElapsedSeconds(Environment.TickCount64) : 0;
 
     public double MaxLobbySeconds => MaxLobbyLifetimeSeconds;
 
@@ -128,6 +185,8 @@ public sealed class BeaconController : IDisposable
 
     public void OnLobbyStart()
     {
+        _timerReset.OnLobbyStart(Environment.TickCount64);
+
         if (!IsHostingBeaconLobby)
             return;
 
@@ -137,11 +196,18 @@ public sealed class BeaconController : IDisposable
         _lastReminderUtc = now;
         _autoPublicAttemptedThisLobby = false;
         _loggedFreeChatBlockThisLobby = false;
-        _autoPublicDueUtc = _config.AutoMakePublic.Value ? now.AddSeconds(AutoPublicDelaySeconds) : null;
+        _makeIntentionalRehostPublic = _hostingPlanner.IsIntentionalRehost;
+        _autoPublicDueUtc = _config.AutoMakePublic.Value || _makeIntentionalRehostPublic
+            ? now.AddSeconds(AutoPublicDelaySeconds)
+            : null;
+        _lastAppliedHostName = null;
         _joinDebouncer.Cancel();
         _slotRotator.Clear();
-        ClearPendingRotateKick();
-        _rehostPlanner.Reset();
+        _conversionPlanner.ResetForNewLobby();
+        _hostingPlanner.OnLobbyHosted();
+        _spamPolicy.ResetForNewLobby();
+        ApplyDesiredMap(now, syncLive: true);
+        ApplyPreferredLobbyTag();
         _chatLimiter.Clear();
         LastChatSendSummary = "";
         LastDisconnectSummary = "";
@@ -153,6 +219,21 @@ public sealed class BeaconController : IDisposable
             _loggedFreeChatBlockThisLobby = true;
             _logError(chatCheck.BlockReason);
         }
+    }
+
+    public void OnGameStart()
+    {
+        var client = AmongUsClient.Instance;
+        if (!_timerReset.PendingEndGame || client == null || !client.AmHost)
+            return;
+
+        var gameManager = GameManager.Instance;
+        if (gameManager == null)
+            return;
+
+        _timerReset.ClearPendingEndGame();
+        gameManager.RpcEndGame(GameOverReason.CrewmatesByVote, false);
+        _logInfo("Ended the Beacon timer reset match with CrewmatesByVote.");
     }
 
     public void OnPlayerJoined(ClientData? client)
@@ -175,48 +256,141 @@ public sealed class BeaconController : IDisposable
             return;
 
         _slotRotator.RecordLeave(client.Id);
-        if (_pendingRotateKickClientId == client.Id)
-            ClearPendingRotateKick();
+        _spamPolicy.ClearClient(client.Id);
+
+        if (!_lastConversionDecision.AllowAutomatedChat)
+            _chatLimiter.DropAutomatedMessages();
     }
 
     public void OnDisconnected(DisconnectReasons reason = DisconnectReasons.Unknown, string? customReason = null)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (!_liveRenameDisabledForSession &&
+            reason is DisconnectReasons.InvalidName or DisconnectReasons.Hacking &&
+            _lastLiveRenameUtc is DateTimeOffset renamedAt &&
+            (now - renamedAt).TotalSeconds is >= 0 and <= HostRenameDisconnectWindowSeconds)
+        {
+            _liveRenameDisabledForSession = true;
+            _logWarning($"Beacon live host-name sync disabled for this session after a recent rename was followed by {reason}.");
+        }
+
+        _timerReset.OnDisconnected();
         _autoPublicDueUtc = null;
         _joinDebouncer.Cancel();
         _slotRotator.Clear();
-        ClearPendingRotateKick();
+        _conversionPlanner.ResetForNewLobby();
         _chatLimiter.Clear();
 
-        bool wasHostingOrRetrying = _wasActiveHostLobby || _rehostPlanner.IsAttemptInFlight;
+        bool wasHosting = _wasActiveHostLobby;
+        bool trackDisconnect = wasHosting || _hostingPlanner.Action.HasValue || RehostPolicy.IsTerminal((int)reason);
+        var previousRetryUtc = _hostingPlanner.NextAttemptUtc;
         _wasActiveHostLobby = false;
+        _hostingPlanner.OnDisconnected(now, (int)reason, wasHosting, _config.AutoRehostOnTimeout.Value);
 
-        if (wasHostingOrRetrying)
-        {
-            string trimmedCustom = string.IsNullOrWhiteSpace(customReason) ? "" : customReason.Trim();
-            LastDisconnectSummary = string.IsNullOrEmpty(trimmedCustom)
-                ? reason.ToString()
-                : $"{reason} ({trimmedCustom})";
-            _logInfo($"Beacon disconnected (reason={LastDisconnectSummary}, chat={_lastFreeChatCheck.ShortStatus}).");
-        }
-
-        if (!wasHostingOrRetrying || !_config.AutoRehostOnTimeout.Value)
-        {
-            _rehostPlanner.CancelPending();
+        if (!trackDisconnect)
             return;
-        }
 
-        if (!RehostPolicy.ShouldAutoRehost((int)reason))
-        {
-            _rehostPlanner.Reset();
-            _logInfo($"Beacon disconnected ({reason}); skipping auto-rehost.");
+        LastDisconnectSummary = string.IsNullOrWhiteSpace(customReason)
+            ? reason.ToString()
+            : $"{reason} ({customReason.Trim()})";
+        _logInfo($"Beacon disconnected (reason={LastDisconnectSummary}, chat={_lastFreeChatCheck.ShortStatus}).");
+
+        if (_hostingPlanner.NextAttemptUtc is DateTimeOffset retryUtc && retryUtc != previousRetryUtc)
+            _logInfo($"Beacon {GetHostingOperation(_hostingPlanner.Action)} will retry in {(retryUtc - now).TotalSeconds:0.#}s after {reason}.");
+        else if (!RehostPolicy.ShouldAutoRehost((int)reason))
+            _logInfo($"Beacon automatic hosting stopped after disconnect reason {reason}.");
+    }
+
+    public void OnChatReceived(PlayerControl? sourcePlayer, string? chatText)
+    {
+        if (!_config.EnableAntiSpamModeration.Value || !IsHostingBeaconLobby || sourcePlayer == null || sourcePlayer.AmOwner)
             return;
+
+        var client = AmongUsClient.Instance;
+        var sender = client.GetClientFromCharacter(sourcePlayer);
+        if (sender == null || sender.Id == client.ClientId)
+            return;
+
+        string? identity = !string.IsNullOrWhiteSpace(sender.ProductUserId) ? $"puid:{sender.ProductUserId.Trim()}"
+            : !string.IsNullOrWhiteSpace(sender.FriendCode) ? $"friend:{sender.FriendCode.Trim()}"
+            : !string.IsNullOrWhiteSpace(sender.PlayerName) ? $"name:{sender.PlayerName.Trim()}"
+            : null;
+        DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+        ModerationDecision decision = _spamPolicy.Evaluate(
+            sender.Id, identity, chatText, nowUtc, _config.SpamKickStrikes.Value,
+            _config.KickInsultsImmediately.Value, _config.BanOnRejoinSpam.Value, _config.ReactiveReplyCooldownSeconds.Value,
+            moderateStartSpam: _lastConversionDecision.AllowStartSpamKick);
+
+        if (decision.Action is ModerationAction.Kick or ModerationAction.Ban)
+        {
+            client.KickPlayer(sender.Id, decision.Action == ModerationAction.Ban);
+            _logInfo($"Beacon moderation issued {decision.Action} for client {sender.Id}: {decision.Reason}.");
         }
 
-        if (_rehostPlanner.NotifyAttemptFailed(now))
-            _logInfo($"Beacon disconnected ({reason}); scheduled auto-rehost attempt {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries}.");
-        else
-            _logError($"Auto-rehost reached max consecutive retries ({RehostBackoffPlanner.MaxConsecutiveRetries}); stopping.");
+        if (decision.ShouldBumpCode && !IsPaused && _lastConversionDecision.AllowAutomatedChat)
+            QueueImmediateAnnouncement(isAutomated: true);
+    }
+
+    private (int StatusCode, string Json) AcceptConfigUpdate(string body)
+    {
+        if (!BeaconConfigUpdateRequest.TryParse(body, out var update, out string error))
+            return (400, JsonSerializer.Serialize(new { ok = false, error }));
+
+        _configUpdates.Enqueue(update);
+        return (200, JsonSerializer.Serialize(new { ok = true, accepted = update }, ConfigResponseOptions));
+    }
+
+    private void ApplyConfigUpdate(BeaconConfigUpdateRequest update, DateTimeOffset nowUtc)
+    {
+        if (update.Region is string region)
+            _config.PreferredRegion.Value = region;
+        if (update.Map is string map)
+            _config.PreferredMap.Value = map;
+        if (update.Tag is string tag)
+            _config.PreferredLobbyTag.Value = tag;
+        if (update.AutoRotate is bool autoRotate)
+            _config.AutoRotateWhenFull.Value = autoRotate;
+        if (update.RotateMinPlayers is int rotateMin)
+            _config.RotateMinPlayers.Value = rotateMin;
+        if (update.MinPlayersForChat is int chatMin)
+        {
+            _config.MinPlayersForAutoChat.Value = chatMin;
+            if (!MeetsAutoChatPlayerThreshold())
+                _chatLimiter.DropAutomatedMessages();
+        }
+        if (update.SyncHostName is bool syncHostName)
+            _config.SyncHostNameToCode.Value = syncHostName;
+        if (update.AntiSpam is bool antiSpam)
+            _config.EnableAntiSpamModeration.Value = antiSpam;
+        if (update.BatchDrop is bool batchDrop)
+            _config.BatchDropEnabled.Value = batchDrop;
+        if (update.BatchTrigger is int batchTrigger)
+            _config.BatchTriggerPlayers.Value = Math.Clamp(batchTrigger, 2, 15);
+        if (update.AdaptiveMap is bool adaptiveMap)
+            _config.AutoAdaptiveMap.Value = adaptiveMap;
+        if (update.ColdMap is string coldMap)
+            _config.ColdHostMap.Value = coldMap;
+        _config.Save();
+
+        var client = AmongUsClient.Instance;
+        bool connected = client != null && client.AmConnected;
+        bool onlineHost = connected && client!.AmHost && client.NetworkMode == NetworkModes.OnlineGame;
+        bool switchingRegion = onlineHost && !string.IsNullOrWhiteSpace(update.Region) &&
+            !RegionHelper.MatchesPreference(LocalRegionName, update.Region);
+        if (switchingRegion || update.Rehost == true)
+        {
+            if (_hostingPlanner.RequestIntentionalRehost(nowUtc, waitForDisconnect: connected) && connected)
+                client!.ExitGame(DisconnectReasons.ExitGame);
+        }
+        else if (onlineHost && IsHostingBeaconLobby)
+        {
+            if (update.Map != null || update.ColdMap != null || update.AdaptiveMap != null)
+                ApplyDesiredMap(nowUtc, syncLive: true);
+            if (update.Tag != null)
+                ApplyPreferredLobbyTag();
+        }
+
+        RefreshLobbyStatus(nowUtc);
     }
 
     public void TogglePause()
@@ -226,7 +400,9 @@ public sealed class BeaconController : IDisposable
             _chatLimiter.Clear();
     }
 
-    public void QueueImmediateAnnouncement()
+    public void QueueImmediateAnnouncement() => QueueImmediateAnnouncement(isAutomated: false);
+
+    private void QueueImmediateAnnouncement(bool isAutomated)
     {
         if (!IsHostingBeaconLobby)
             return;
@@ -241,7 +417,7 @@ public sealed class BeaconController : IDisposable
         }
 
         string msg = BuildFormattedMessage(DateTimeOffset.UtcNow);
-        _chatLimiter.Enqueue(msg);
+        _chatLimiter.Enqueue(msg, isAutomated);
     }
 
     public bool TryHandleChatCommand(string? rawText)
@@ -265,7 +441,7 @@ public sealed class BeaconController : IDisposable
                 _syncSource = "Manual";
                 _lastSyncReceivedUtc = now;
                 ShowLocalChat($"Locked code to {parsed.Argument} ({CurrentState.Status}).");
-                if (!IsPaused && HasRemotePlayers())
+                if (!IsPaused)
                     QueueImmediateAnnouncement();
                 break;
 
@@ -284,6 +460,21 @@ public sealed class BeaconController : IDisposable
                     UpdatedUtc = now
                 };
                 ShowLocalChat($"Manual status set to {CurrentState.Status}.");
+                break;
+
+            case BeaconCommandKind.SetRegion:
+                ShowLocalChat($"Preferred region set to {parsed.Argument}.");
+                ApplyConfigUpdate(new BeaconConfigUpdateRequest { Region = parsed.Argument }, now);
+                break;
+
+            case BeaconCommandKind.SetMap:
+                ApplyConfigUpdate(new BeaconConfigUpdateRequest { Map = parsed.Argument }, now);
+                ShowLocalChat($"Preferred map set to {parsed.Argument}.");
+                break;
+
+            case BeaconCommandKind.SetTag:
+                ApplyConfigUpdate(new BeaconConfigUpdateRequest { Tag = parsed.Argument }, now);
+                ShowLocalChat($"Preferred tag set to {parsed.Argument}.");
                 break;
 
             case BeaconCommandKind.Pause:
@@ -329,6 +520,9 @@ public sealed class BeaconController : IDisposable
 
     public void Tick(DateTimeOffset nowUtc)
     {
+        if (_timerReset.PendingEndGame && ShipStatus.Instance != null)
+            OnGameStart();
+
         _chatLimiter.UpdateMinInterval(_config.EffectiveMinChatIntervalSeconds);
         _joinDebouncer.UpdateDelay(_config.JoinGreetingDelaySeconds.Value);
 
@@ -339,40 +533,488 @@ public sealed class BeaconController : IDisposable
         }
 
         DrainSyncInputs(nowUtc);
+        while (_configUpdates.TryDequeue(out var update))
+            ApplyConfigUpdate(update, nowUtc);
+
+        if (nowUtc >= _nextStatusRefreshUtc)
+            RefreshLobbyStatus(nowUtc);
+        QueueLobbyStatusFileWrite(nowUtc);
 
         if (!IsHostingBeaconLobby)
         {
-            HandleRehostLoop(nowUtc);
+            _lastConversionDecision = EvaluateConversion(nowUtc);
+            HandleLobbyHosting(nowUtc);
+            return;
+        }
+
+        if (TryStartTimerReset())
+            return;
+
+        _lastConversionDecision = EvaluateConversion(nowUtc);
+        if (_lastConversionDecision.ShouldFlushRehost)
+        {
+            _logInfo("Beacon batch-drop wave completed; cleanly rehosting for the next fill wave.");
+            if (_hostingPlanner.RequestIntentionalRehost(nowUtc, waitForDisconnect: true))
+                AmongUsClient.Instance?.ExitGame(DisconnectReasons.ExitGame);
             return;
         }
 
         HandleAutoPublic(nowUtc);
+        SyncAdaptiveMap(nowUtc);
+        SyncLiveHostName(nowUtc);
         HandleAnnouncements(nowUtc);
         HandleSlotRotation(nowUtc);
         DrainChatQueue(nowUtc);
     }
 
-    private void HandleRehostLoop(DateTimeOffset nowUtc)
+    internal void RefreshLobbyStatus() => RefreshLobbyStatus(DateTimeOffset.UtcNow);
+
+    private void RefreshLobbyStatus(DateTimeOffset nowUtc)
     {
-        if (!_config.AutoRehostOnTimeout.Value)
-        {
-            if (_rehostPlanner.IsPending || _rehostPlanner.IsAttemptInFlight)
-                _rehostPlanner.CancelPending();
-            return;
-        }
+        _nextStatusRefreshUtc = nowUtc.AddSeconds(StatusRefreshIntervalSeconds);
 
-        if (_rehostPlanner.IsAttemptTimedOut(nowUtc))
+        try
         {
-            if (_rehostPlanner.NotifyAttemptFailed(nowUtc))
-                _logInfo($"Auto-rehost attempt timed out; scheduled retry {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries}.");
-            else
-                _logError($"Auto-rehost reached max consecutive retries ({RehostBackoffPlanner.MaxConsecutiveRetries}); stopping.");
-            return;
-        }
+            var client = AmongUsClient.Instance;
+            bool connected = client != null && client.AmConnected;
+            bool hosting = connected && IsHostingBeaconLobby;
+            bool inGame = connected && ShipStatus.Instance != null;
+            bool offline = !hosting && !inGame;
 
-        if (_rehostPlanner.PollDue(nowUtc))
-            TryTriggerRehost(nowUtc);
+            string code = connected && client!.GameId != 32
+                ? RoomCodeValidator.Normalize(GameCode.IntToGameName(client.GameId)) ?? ""
+                : "";
+            int players = offline ? 0 : GetCurrentPlayerCount();
+            var options = offline ? null : GameOptionsManager.Instance?.CurrentGameOptions;
+            byte? mapId = options?.MapId;
+
+            long nowMilliseconds = Environment.TickCount64;
+            int uptime = offline ? 0 : Math.Max(0, (int)_timerReset.ElapsedSeconds(nowMilliseconds));
+            int? liveRemaining = offline ? null : GetLiveLobbySecondsRemaining();
+            int? timerRemaining = offline ? null : Math.Max(0, liveRemaining ?? (MaxLobbyLifetimeSeconds - uptime));
+            int? resetIn = offline || !_config.AutoStartAtNineMinutes.Value
+                ? null
+                : _timerReset.SecondsUntilReset(liveRemaining, _config.AutoStartElapsedSeconds.Value, nowMilliseconds);
+
+            var status = new BeaconLobbyStatus
+            {
+                State = hosting ? "open" : inGame ? "in-game" : "offline",
+                Code = code,
+                Region = LocalRegionName,
+                Players = players,
+                MaxPlayers = options?.MaxPlayers ?? 15,
+                IsPublic = connected && client!.IsGamePublic,
+                UptimeSeconds = uptime,
+                TimerRemainingSeconds = timerRemaining,
+                ResetInSeconds = resetIn,
+                ChatStatus = ChatStatusSummary,
+                Paused = IsPaused,
+                Map = mapId is byte id ? BeaconLobbyPreferences.GetMapName(id) : "",
+                MapId = mapId,
+                LobbyTag = offline ? "" : ReadHostLobbyTag(),
+                HostName = offline ? "" : PlayerControl.LocalPlayer?.Data?.PlayerName ?? "",
+                PreferredRegion = _config.PreferredRegion.Value,
+                PreferredMap = _config.PreferredMap.Value,
+                PreferredTag = _config.PreferredLobbyTag.Value,
+                AutoRotate = _config.AutoRotateWhenFull.Value,
+                AntiSpam = _config.EnableAntiSpamModeration.Value,
+                KickedCount = _spamPolicy.KickedCount,
+                ConversionPhase = _lastConversionDecision.PhaseKey,
+                BatchDrop = _config.BatchDropEnabled.Value,
+                BatchTrigger = _config.BatchTriggerPlayers.Value,
+                AdaptiveMap = _config.AutoAdaptiveMap.Value,
+                ColdMap = _config.ColdHostMap.Value,
+                ProcessUptimeSeconds = Math.Max(0, (int)((nowMilliseconds - _processStartedTickMs) / 1000L)),
+                AuthSuspectedExpired = _hostingPlanner.IsAuthSuspectedExpired,
+                Target = CurrentState,
+                UpdatedAt = nowUtc.ToUnixTimeSeconds()
+            };
+            Volatile.Write(ref _statusJson, status.ToJson());
+        }
+        catch (Exception ex)
+        {
+            _logError($"Failed to refresh Beacon lobby status: {ex.Message}");
+        }
     }
+
+    private void QueueLobbyStatusFileWrite(DateTimeOffset nowUtc)
+    {
+        if (_statusFilePath is not string path || nowUtc < _nextStatusFileWriteUtc || _statusFileWrite?.IsCompleted == false)
+            return;
+
+        _nextStatusFileWriteUtc = nowUtc.AddSeconds(StatusFileWriteIntervalSeconds);
+        string json = Volatile.Read(ref _statusJson);
+        _statusFileWrite = Task.Run(() => FileStateTransport.TryWriteAtomic(path, json));
+    }
+
+    private static string? GetStatusFilePath()
+    {
+        try
+        {
+            string? starDataPath = Environment.GetEnvironmentVariable("STAR_DATA_PATH");
+            string? gameRoot = string.IsNullOrWhiteSpace(starDataPath)
+                ? BepInEx.Paths.GameRootPath
+                : Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(starDataPath)));
+            return string.IsNullOrWhiteSpace(gameRoot) ? null : Path.Combine(gameRoot, "lobby_state.json");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private bool TryStartTimerReset()
+    {
+        bool enabled = _config.AutoStartAtNineMinutes.Value;
+        if (!enabled || !_timerReset.CanAttempt || AmongUsClient.Instance?.AmConnected != true)
+            return false;
+
+        var startManager = GameStartManager.Instance;
+        if (startManager == null || startManager.startState != GameStartManager.StartingStates.NotStarting)
+            return false;
+
+        int? remainingSeconds = GetLiveLobbySecondsRemaining();
+        long nowMilliseconds = Environment.TickCount64;
+        if (!_timerReset.TryStart(enabled, remainingSeconds, _config.AutoStartElapsedSeconds.Value, nowMilliseconds))
+            return false;
+
+        string timing = remainingSeconds is int remaining
+            ? $"{remaining}s remaining on the live timer"
+            : $"{_timerReset.ElapsedSeconds(nowMilliseconds):0.0}s elapsed (live timer unavailable)";
+
+        int playerCount = GetCurrentPlayerCount();
+        if (playerCount < 4)
+        {
+            _timerReset.ClearPendingEndGame();
+            _logInfo($"Beacon lobby has {playerCount}/4 players at timer reset ({timing}); cleanly rehosting instead of BeginGame.");
+            if (_hostingPlanner.RequestIntentionalRehost(DateTimeOffset.UtcNow, waitForDisconnect: true))
+                AmongUsClient.Instance?.ExitGame(DisconnectReasons.ExitGame);
+            return true;
+        }
+
+        int previousMinPlayers = startManager.MinPlayers;
+        try
+        {
+            startManager.MinPlayers = 1;
+            _logInfo($"Starting a match to reset the Beacon lobby timer ({timing}).");
+            startManager.BeginGame();
+        }
+        catch (Exception ex)
+        {
+            _timerReset.ClearPendingEndGame();
+            _logError($"Failed to start the Beacon timer reset match: {ex}");
+            if (startManager != null)
+                startManager.MinPlayers = previousMinPlayers;
+        }
+
+        return true;
+    }
+
+    private static int? GetLiveLobbySecondsRemaining()
+    {
+        try
+        {
+            var hud = HudManager.InstanceExists ? HudManager.Instance : null;
+            var timerUI = hud != null ? hud.LobbyTimerExtensionUI : null;
+            var timerText = timerUI != null ? timerUI.timerText : null;
+            return timerText != null && timerText.gameObject.activeInHierarchy
+                ? timerText.GetSecondsRemaining()
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void HandleLobbyHosting(DateTimeOffset nowUtc)
+    {
+        bool autoHostEnabled = _config.AutoHostOnStartup.Value;
+        bool autoRehostEnabled = _config.AutoRehostOnTimeout.Value;
+        _hostingPlanner.CancelDisabledAttempts(autoHostEnabled, autoRehostEnabled);
+        if (!_hostingPlanner.StartupPending && !_hostingPlanner.Action.HasValue)
+            return;
+
+        if (_hostingPlanner.IsAttemptTimedOut(nowUtc))
+            ScheduleHostingRetry(nowUtc, "lobby creation timed out", isTimeout: true);
+
+        var client = AmongUsClient.Instance;
+        bool canCreate = client != null && !client.AmConnected && LobbyBehaviour.Instance == null && ShipStatus.Instance == null;
+        var ps = canCreate ? PSManager.Instance : null;
+        bool inMainMenu = SceneManager.GetActiveScene().name == "MainMenu";
+        bool startupReady = autoHostEnabled && _hostingPlanner.StartupPending && ps != null &&
+            inMainMenu && IsSignedInForOnlinePlay();
+        bool rehostReady = ps != null && (!_hostingPlanner.IsIntentionalRehost || (inMainMenu && IsSignedInForOnlinePlay()));
+
+        var attempt = _hostingPlanner.PollDue(nowUtc, startupReady, rehostReady: rehostReady);
+        if (attempt is null || ps == null)
+            return;
+
+        try
+        {
+            GameModes gameMode = attempt == LobbyHostAttempt.Startup ? GameModes.Normal : GetRehostGameMode();
+            string region = SelectPreferredRegion();
+            _logInfo($"Beacon {GetHostingOperation(attempt)} is creating a vanilla lobby in {region}.");
+
+            var eos = EOSManager.InstanceExists ? EOSManager.Instance : null;
+            if (eos != null && eos.IsFreechatAllowed())
+            {
+                var multiplayer = DataManager.Settings?.Multiplayer;
+                if (multiplayer != null)
+                    multiplayer.ChatMode = QuickChatModes.FreeChatOrQuickChat;
+            }
+
+            GameOptionsManager.Instance?.SwitchGameMode(gameMode);
+            ApplyDesiredMap(nowUtc, syncLive: false);
+            ApplyPreferredLobbyTag();
+            if (_config.SyncHostNameToCode.Value)
+                DataManager.Player.Customization.Name = GetDesiredHostName(nowUtc);
+
+            ps.CreateGame(gameMode);
+        }
+        catch (Exception ex)
+        {
+            ScheduleHostingRetry(nowUtc, ex.Message);
+        }
+    }
+
+    private string GetDesiredMapName(DateTimeOffset nowUtc)
+    {
+        string effectiveStatus = CurrentState.GetEffectiveStatus(nowUtc, _config.StaleSeconds.Value, IsManualOverride);
+        byte? currentMapId = GameOptionsManager.Instance?.CurrentGameOptions?.MapId;
+        string? currentMapName = currentMapId is byte id ? BeaconLobbyPreferences.GetMapName(id) : null;
+        return AdaptiveMapPolicy.SelectDesiredMap(
+            enabled: _config.AutoAdaptiveMap.Value,
+            preferredWarmMap: _config.PreferredMap.Value,
+            coldMap: _config.ColdHostMap.Value,
+            targetEffectiveStatus: effectiveStatus,
+            hasValidRoomCode: CurrentState.HasValidRoomCode,
+            targetPlayers: CurrentState.Players,
+            coldHostMaxPlayers: _config.ColdHostMaxPlayers.Value,
+            warmHostMapPlayers: _config.WarmHostMapPlayers.Value,
+            currentMapName: currentMapName);
+    }
+
+    private void SyncAdaptiveMap(DateTimeOffset nowUtc)
+    {
+        if (!_config.AutoAdaptiveMap.Value || nowUtc < _nextAdaptiveMapSyncUtc)
+            return;
+
+        _nextAdaptiveMapSyncUtc = nowUtc.AddSeconds(AdaptiveMapSyncIntervalSeconds);
+        string desiredMap = GetDesiredMapName(nowUtc);
+        if (!BeaconLobbyPreferences.TryParseMap(desiredMap, out byte desiredId, out string canonical))
+            return;
+
+        byte? currentId = GameOptionsManager.Instance?.CurrentGameOptions?.MapId;
+        if (currentId == desiredId)
+            return;
+
+        ApplyMapById(desiredId, syncLive: true);
+        _logInfo($"Beacon auto-adaptive map switched live to {canonical} (Host players={CurrentState.Players}, phase={_lastConversionDecision.PhaseKey}).");
+    }
+
+    private void ApplyDesiredMap(DateTimeOffset nowUtc, bool syncLive)
+    {
+        string desired = GetDesiredMapName(nowUtc);
+        if (!BeaconLobbyPreferences.TryParseMap(desired, out byte mapId, out _))
+        {
+            _logError($"Invalid Beacon map '{desired}'.");
+            return;
+        }
+
+        ApplyMapById(mapId, syncLive);
+    }
+
+    private void ApplyMapById(byte mapId, bool syncLive)
+    {
+        try
+        {
+            var options = GameOptionsManager.Instance;
+            if (options == null)
+                return;
+
+            options.GameHostOptions?.SetByte(ByteOptionNames.MapId, mapId);
+            options.normalGameHostOptions?.SetByte(ByteOptionNames.MapId, mapId);
+            options.SaveNormalHostOptions();
+
+            if (syncLive && options.CurrentGameOptions is { } current)
+            {
+                current.SetByte(ByteOptionNames.MapId, mapId);
+                var manager = GameManager.Instance;
+                if (manager != null)
+                    manager.LogicOptions?.SyncOptions();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logError($"Failed to apply Beacon map: {ex.Message}");
+        }
+    }
+
+    private void ApplyPreferredLobbyTag()
+    {
+        if (!BeaconLobbyPreferences.TryParseLobbyTag(_config.PreferredLobbyTag.Value, out string tag))
+        {
+            _logError($"Invalid Beacon preferred lobby tag '{_config.PreferredLobbyTag.Value}'.");
+            return;
+        }
+
+        try
+        {
+            var multiplayer = DataManager.Settings.Multiplayer;
+            var tags = new Il2CppSystem.Collections.Generic.HashSet<string>();
+            if (tag != "None")
+            {
+                string wireTag = tag;
+                var validTags = multiplayer.ValidGameFilterOptions?.FilterTags;
+                if (validTags != null)
+                {
+                    foreach (string candidate in validTags)
+                    {
+                        if (ParseGameTag(candidate) == tag)
+                        {
+                            wireTag = candidate;
+                            break;
+                        }
+                    }
+                }
+                tags.Add(wireTag);
+            }
+            multiplayer.HostGameFilterOptions = new GameFilterOptions
+            {
+                FilterTags = tags,
+                LastRefreshTime = multiplayer.HostGameFilterOptions?.LastRefreshTime ?? default
+            };
+        }
+        catch (Exception ex)
+        {
+            _logError($"Failed to apply Beacon preferred lobby tag: {ex.Message}");
+        }
+    }
+
+    private static string ReadHostLobbyTag()
+    {
+        try
+        {
+            var tags = DataManager.Settings?.Multiplayer?.HostGameFilterOptions?.FilterTags;
+            if (tags == null)
+                return "";
+            foreach (string tag in tags)
+                return ParseGameTag(tag);
+            return "None";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string ParseGameTag(string tag)
+    {
+        const string defaultTagPrefix = "DefaultFilterTag_";
+        if (tag.StartsWith(defaultTagPrefix, StringComparison.OrdinalIgnoreCase))
+            tag = tag[defaultTagPrefix.Length..];
+        return BeaconLobbyPreferences.TryParseLobbyTag(tag, out string canonical) ? canonical : tag;
+    }
+
+    private string GetDesiredHostName(DateTimeOffset nowUtc) =>
+        HostNameFormatter.FormatHostName(CurrentState, nowUtc, _config.StaleSeconds.Value,
+            IsManualOverride, fallbackName: _config.FallbackHostName.Value);
+
+    private void SyncLiveHostName(DateTimeOffset nowUtc)
+    {
+        if (!_config.SyncHostNameToCode.Value || _liveRenameDisabledForSession ||
+            _lobbyStartedUtc == DateTimeOffset.MinValue ||
+            nowUtc < _lobbyStartedUtc.AddSeconds(AutoPublicDelaySeconds) ||
+            nowUtc < _nextLiveRenameUtc)
+            return;
+
+        var local = PlayerControl.LocalPlayer;
+        if (local == null || !local.AmOwner || local.Data == null)
+            return;
+
+        string desiredName = GetDesiredHostName(nowUtc);
+        if (desiredName == _lastAppliedHostName)
+            return;
+
+        _nextLiveRenameUtc = nowUtc.AddSeconds(HostRenameIntervalSeconds);
+        try
+        {
+            DataManager.Player.Customization.Name = desiredName;
+            if (local.Data.PlayerName != desiredName)
+            {
+                _lastLiveRenameUtc = nowUtc;
+                local.RpcSetName(desiredName);
+            }
+            _lastAppliedHostName = desiredName;
+        }
+        catch (Exception ex)
+        {
+            _logError($"Failed to sync the Beacon host name: {ex.Message}");
+        }
+    }
+
+    private static bool IsSignedInForOnlinePlay()
+    {
+        var eos = DestroyableSingleton<EOSManager>.InstanceExists ? DestroyableSingleton<EOSManager>.Instance : null;
+        var account = AccountManager.InstanceExists ? AccountManager.Instance : null;
+        return eos != null && eos.HasFinishedLoginFlow() && account != null && account.CanPlayOnline();
+    }
+
+    private string SelectPreferredRegion()
+    {
+        var server = ServerManager.Instance;
+        if (server == null)
+            throw new InvalidOperationException("ServerManager is unavailable");
+
+        var currentRegion = server.CurrentRegion;
+        string preferred = _config.PreferredRegion.Value;
+        if (!string.IsNullOrWhiteSpace(preferred) && !RegionHelper.MatchesPreference(currentRegion?.Name, preferred))
+        {
+            var regions = server.AvailableRegions;
+            if (regions == null || regions.Length == 0)
+                throw new InvalidOperationException("the region list is unavailable");
+
+            foreach (var region in regions)
+            {
+                if (region == null || !RegionHelper.MatchesPreference(region.Name, preferred))
+                    continue;
+
+                server.SetRegion(region);
+                _logInfo($"Beacon selected region {region.Name}.");
+                return region.Name;
+            }
+
+            if (currentRegion != null)
+                _logInfo($"Beacon found no region matching '{preferred}'. Keeping {currentRegion.Name}.");
+        }
+
+        return currentRegion?.Name ?? throw new InvalidOperationException("the current region is unavailable");
+    }
+
+    private static GameModes GetRehostGameMode()
+    {
+        try
+        {
+            return GameOptionsManager.Instance?.CurrentGameOptions?.GameMode ?? GameModes.Normal;
+        }
+        catch
+        {
+            return GameModes.Normal;
+        }
+    }
+
+    private void ScheduleHostingRetry(DateTimeOffset nowUtc, string reason, bool isTimeout = false)
+    {
+        _hostingPlanner.ScheduleRetry(nowUtc, isTimeout);
+        if (_hostingPlanner.IsAuthSuspectedExpired)
+            _logWarning($"Beacon EOS/auth session likely expired after {_hostingPlanner.ConsecutiveTimeouts} consecutive lobby creation timeouts.");
+        if (_hostingPlanner.NextAttemptUtc is DateTimeOffset retryUtc)
+            _logError($"Beacon {GetHostingOperation(_hostingPlanner.Action)} failed ({reason}). Retrying in {(retryUtc - nowUtc).TotalSeconds:0.#}s.");
+    }
+
+    private static string GetHostingOperation(LobbyHostAttempt? attempt) =>
+        attempt == LobbyHostAttempt.Startup ? "startup auto-host" : "auto-rehost";
 
     private void DrainSyncInputs(DateTimeOffset nowUtc)
     {
@@ -405,11 +1047,11 @@ public sealed class BeaconController : IDisposable
             && incoming.HasValidRoomCode
             && !string.Equals(prevCode, incoming.RoomCode, StringComparison.Ordinal)
             && !string.Equals(_lastAnnouncedCode, incoming.RoomCode, StringComparison.Ordinal)
-            && HasRemotePlayers())
+            && _lastConversionDecision.AllowAutomatedChat)
         {
             _lastAnnouncedCode = incoming.RoomCode;
             _lastReminderUtc = nowUtc;
-            QueueImmediateAnnouncement();
+            QueueImmediateAnnouncement(isAutomated: true);
         }
     }
 
@@ -418,7 +1060,7 @@ public sealed class BeaconController : IDisposable
         if (_autoPublicAttemptedThisLobby)
             return;
 
-        if (!_config.AutoMakePublic.Value)
+        if (!_config.AutoMakePublic.Value && !_makeIntentionalRehostPublic)
         {
             _autoPublicDueUtc = null;
             return;
@@ -446,14 +1088,46 @@ public sealed class BeaconController : IDisposable
         }
     }
 
+    private BeaconConversionDecision EvaluateConversion(DateTimeOffset nowUtc)
+    {
+        string effectiveStatus = CurrentState.GetEffectiveStatus(nowUtc, _config.StaleSeconds.Value, IsManualOverride);
+        int beaconPlayers = IsHostingBeaconLobby ? GetCurrentPlayerCount() : 0;
+        return _conversionPlanner.Evaluate(
+            targetEffectiveStatus: effectiveStatus,
+            hasValidRoomCode: CurrentState.HasValidRoomCode,
+            targetPlayers: CurrentState.Players,
+            beaconPlayers: beaconPlayers,
+            nowUtc: nowUtc,
+            batchDropEnabled: _config.BatchDropEnabled.Value,
+            coldHostMaxPlayers: _config.ColdHostMaxPlayers.Value,
+            warmHostPausePlayers: _config.WarmHostPausePlayers.Value,
+            batchTriggerPlayers: _config.BatchTriggerPlayers.Value,
+            batchEarlyTriggerPlayers: _config.BatchEarlyTriggerPlayers.Value,
+            batchEarlyHoldSeconds: _config.BatchEarlyHoldSeconds.Value,
+            batchDropDurationSeconds: _config.BatchDropDurationSeconds.Value,
+            warmMinPlayersForChat: _config.MinPlayersForAutoChat.Value,
+            configuredReminderSeconds: _config.ReminderIntervalSeconds.Value);
+    }
+
     private void HandleAnnouncements(DateTimeOffset nowUtc)
     {
         if (IsPaused || !_lastFreeChatCheck.CanSendFreeChat)
             return;
 
-        if (!HasRemotePlayers())
+        if (!_lastConversionDecision.AllowAutomatedChat)
+        {
+            _chatLimiter.DropAutomatedMessages();
+            return;
+        }
+
+        if (_lastConversionDecision.ShouldTriggerBatchAnnouncement)
         {
             _joinDebouncer.Cancel();
+            _lastReminderUtc = nowUtc;
+            if (CurrentState.HasValidRoomCode)
+                _lastAnnouncedCode = CurrentState.RoomCode;
+            _logInfo($"Beacon batch-drop triggered at {GetCurrentPlayerCount()}/15 players (Host={CurrentState.Players}/15, code={CurrentState.RoomCode}).");
+            _chatLimiter.Enqueue(BuildFormattedMessage(nowUtc), isAutomated: true);
             return;
         }
 
@@ -462,11 +1136,11 @@ public sealed class BeaconController : IDisposable
             _lastReminderUtc = nowUtc;
             if (CurrentState.HasValidRoomCode)
                 _lastAnnouncedCode = CurrentState.RoomCode;
-            _chatLimiter.Enqueue(BuildFormattedMessage(nowUtc));
+            _chatLimiter.Enqueue(BuildFormattedMessage(nowUtc), isAutomated: true);
             return;
         }
 
-        double reminderSeconds = Math.Max(5.0, _config.ReminderIntervalSeconds.Value);
+        double reminderSeconds = Math.Max(5.0, _lastConversionDecision.EffectiveReminderSeconds);
         double sinceReminder = (nowUtc - _lastReminderUtc).TotalSeconds;
         double sinceLastSend = _chatLimiter.LastSentUtc == DateTimeOffset.MinValue
             ? double.MaxValue
@@ -475,38 +1149,18 @@ public sealed class BeaconController : IDisposable
         if (sinceReminder >= reminderSeconds && sinceLastSend >= reminderSeconds)
         {
             _lastReminderUtc = nowUtc;
-            _chatLimiter.Enqueue(BuildFormattedMessage(nowUtc));
+            _chatLimiter.Enqueue(BuildFormattedMessage(nowUtc), isAutomated: true);
         }
     }
 
     private void HandleSlotRotation(DateTimeOffset nowUtc)
     {
-        if (!_config.AutoRotateWhenFull.Value)
-        {
-            ClearPendingRotateKick();
+        if (!_config.AutoRotateWhenFull.Value || !_lastConversionDecision.AllowSlotRotation)
             return;
-        }
 
         var client = AmongUsClient.Instance;
         if (client == null || PlayerControl.AllPlayerControls == null)
             return;
-
-        if (_pendingRotateKickClientId.HasValue)
-        {
-            int pendingId = _pendingRotateKickClientId.Value;
-            if (!IsClientConnected(client, pendingId))
-            {
-                _slotRotator.RecordLeave(pendingId);
-                ClearPendingRotateKick();
-                return;
-            }
-
-            if (_pendingRotateKickDueUtc.HasValue && nowUtc >= _pendingRotateKickDueUtc.Value)
-            {
-                ExecuteRotateKick(client, pendingId);
-            }
-            return;
-        }
 
         _slotRotator.PruneMissing(id => IsClientConnected(client, id));
 
@@ -526,41 +1180,23 @@ public sealed class BeaconController : IDisposable
             totalPlayers,
             maxPlayers,
             _config.RotateGraceSeconds.Value,
-            nowUtc);
+            nowUtc,
+            rotateMinPlayers: _config.RotateMinPlayers.Value);
 
         if (!targetId.HasValue)
             return;
-
-        bool shouldSendNotice = !IsPaused && (nowUtc - _lastRotateNoticeUtc).TotalSeconds >= 20.0;
-        if (shouldSendNotice)
-        {
-            _lastRotateNoticeUtc = nowUtc;
-            _chatLimiter.Enqueue(RotateNoticeMessage);
-            _pendingRotateKickClientId = targetId.Value;
-            _waitingForRotateNoticeSend = true;
-            _pendingRotateKickDueUtc = nowUtc.AddSeconds(RotateKickMaxWaitSeconds);
-            return;
-        }
 
         ExecuteRotateKick(client, targetId.Value);
     }
 
     private void ExecuteRotateKick(AmongUsClient client, int targetId)
     {
-        ClearPendingRotateKick();
         _slotRotator.RecordLeave(targetId);
         if (!IsClientConnected(client, targetId))
             return;
 
         client.KickPlayer(targetId, false);
         _logInfo($"Rotated out oldest remote clientId={targetId} (never banned).");
-    }
-
-    private void ClearPendingRotateKick()
-    {
-        _pendingRotateKickClientId = null;
-        _pendingRotateKickDueUtc = null;
-        _waitingForRotateNoticeSend = false;
     }
 
     private static bool IsClientConnected(AmongUsClient client, int clientId)
@@ -580,11 +1216,14 @@ public sealed class BeaconController : IDisposable
 
     private void DrainChatQueue(DateTimeOffset nowUtc)
     {
-        var local = PlayerControl.LocalPlayer;
-        if (local == null)
+        if (_chatLimiter.PendingCount == 0)
             return;
 
-        if (_chatLimiter.PendingCount == 0)
+        if (!_lastConversionDecision.AllowAutomatedChat)
+            _chatLimiter.DropAutomatedMessages();
+
+        var local = PlayerControl.LocalPlayer;
+        if (local == null || _chatLimiter.PendingCount == 0)
             return;
 
         FreeChatCheckResult chatCheck = RefreshFreeChatStatus();
@@ -608,12 +1247,6 @@ public sealed class BeaconController : IDisposable
             bool sent = local.RpcSendChat(msg);
             LastChatSendSummary = sent ? "Sent OK" : "Rpc=False";
             _logInfo($"Beacon RpcSendChat (ok={sent}, len={msg.Length}, chat={chatCheck.ShortStatus}): {msg}");
-
-            if (_waitingForRotateNoticeSend && string.Equals(msg, RotateNoticeMessage, StringComparison.Ordinal))
-            {
-                _waitingForRotateNoticeSend = false;
-                _pendingRotateKickDueUtc = nowUtc.AddSeconds(RotateKickDelayAfterNoticeSeconds);
-            }
         }
     }
 
@@ -663,51 +1296,6 @@ public sealed class BeaconController : IDisposable
         return _lastFreeChatCheck;
     }
 
-    private void TryTriggerRehost(DateTimeOffset nowUtc)
-    {
-        try
-        {
-            if (AmongUsClient.Instance != null && AmongUsClient.Instance.AmConnected)
-            {
-                _rehostPlanner.CancelPending();
-                return;
-            }
-
-            var ps = PSManager.Instance;
-            if (ps == null)
-            {
-                ScheduleNextRetryAfterFailure(nowUtc, "PSManager.Instance was null");
-                return;
-            }
-
-            GameModes mode = GameModes.Normal;
-            try
-            {
-                if (GameOptionsManager.Instance?.CurrentGameOptions != null)
-                    mode = GameOptionsManager.Instance.CurrentGameOptions.GameMode;
-            }
-            catch
-            {
-                mode = GameModes.Normal;
-            }
-
-            _logInfo($"Auto-rehosting vanilla beacon lobby (attempt {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries})...");
-            ps.CreateGame(mode);
-        }
-        catch (Exception ex)
-        {
-            ScheduleNextRetryAfterFailure(nowUtc, ex.Message);
-        }
-    }
-
-    private void ScheduleNextRetryAfterFailure(DateTimeOffset nowUtc, string reason)
-    {
-        if (_rehostPlanner.NotifyAttemptFailed(nowUtc))
-            _logError($"Auto-rehost failed ({reason}); scheduled retry {_rehostPlanner.ConsecutiveRetries}/{RehostBackoffPlanner.MaxConsecutiveRetries}.");
-        else
-            _logError($"Auto-rehost failed ({reason}) and reached max consecutive retries ({RehostBackoffPlanner.MaxConsecutiveRetries}); stopping.");
-    }
-
     private string BuildFormattedMessage(DateTimeOffset nowUtc) =>
         TemplateFormatter.FormatAnnouncement(
             CurrentState,
@@ -716,17 +1304,17 @@ public sealed class BeaconController : IDisposable
             IsManualOverride,
             _config.TemplateOpen.Value,
             _config.TemplateInGame.Value,
-            _config.TemplateClosed.Value);
+            _config.TemplateClosed.Value,
+            hidePlayerCount: _lastConversionDecision.HideTargetPlayerCount,
+            useBatchDropTemplate: _lastConversionDecision.UseBatchDropTemplate,
+            templateBatchDrop: _config.TemplateBatchDrop.Value);
 
-    private static bool HasRemotePlayers()
-    {
-        var all = PlayerControl.AllPlayerControls;
-        if (all != null && all.Count > 1)
-            return true;
+    private bool MeetsAutoChatPlayerThreshold() =>
+        AutoChatPolicy.MeetsPlayerThreshold(GetCurrentPlayerCount(), _config.MinPlayersForAutoChat.Value);
 
-        var client = AmongUsClient.Instance;
-        return client?.allClients != null && client.allClients.Count > 1;
-    }
+    // Client records reflect joins and leaves before player objects finish spawning or despawning.
+    private static int GetCurrentPlayerCount() =>
+        AmongUsClient.Instance?.allClients?.Count ?? PlayerControl.AllPlayerControls?.Count ?? 0;
 
     private static void ShowLocalChat(string message)
     {

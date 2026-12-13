@@ -21,7 +21,7 @@ public static class RoomCodeValidator
 
 public static class ChatSanitizer
 {
-    public const int MaxAmongUsChatLength = 100;
+    public const int MaxAmongUsChatLength = 75;
 
     public static string SanitizeAndTruncate(string? raw, int maxLength = MaxAmongUsChatLength)
     {

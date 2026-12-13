@@ -11,7 +11,10 @@ public enum BeaconCommandKind
     SendNow,
     Info,
     ToggleHud,
-    Invalid
+    Invalid,
+    SetRegion,
+    SetMap,
+    SetTag
 }
 
 public readonly record struct ParsedBeaconCommand(
@@ -32,7 +35,7 @@ public static class CommandParser
 
         int spaceIdx = trimmed.IndexOf(' ');
         string cmd = (spaceIdx < 0 ? trimmed : trimmed.Substring(0, spaceIdx)).ToLowerInvariant();
-        return cmd is "/bcode" or "/bauto" or "/bstatus" or "/bpause" or "/bresume" or "/bnow" or "/binfo" or "/bhud";
+        return cmd is "/bcode" or "/bauto" or "/bstatus" or "/bpause" or "/bresume" or "/bpost" or "/bnow" or "/binfo" or "/bhud" or "/bregion" or "/bmap" or "/btag";
     }
 
     public static ParsedBeaconCommand Parse(string? rawText)
@@ -66,10 +69,23 @@ public static class CommandParser
                     return new ParsedBeaconCommand(BeaconCommandKind.Invalid, Error: "Usage: /bstatus open|ingame|closed");
                 return new ParsedBeaconCommand(BeaconCommandKind.SetStatus, Argument: BeaconStatus.Normalize(lower));
             }
+            case "/bregion":
+                return arg.Length == 0
+                    ? new ParsedBeaconCommand(BeaconCommandKind.Invalid, Error: "Usage: /bregion <region>")
+                    : new ParsedBeaconCommand(BeaconCommandKind.SetRegion, RegionHelper.NormalizeRegion(arg));
+            case "/bmap":
+                return BeaconLobbyPreferences.TryParseMap(arg, out _, out string map)
+                    ? new ParsedBeaconCommand(BeaconCommandKind.SetMap, map)
+                    : new ParsedBeaconCommand(BeaconCommandKind.Invalid, Error: "Usage: /bmap Skeld|MiraHQ|Polus|Airship|Fungle");
+            case "/btag":
+                return arg.Length > 0 && BeaconLobbyPreferences.TryParseLobbyTag(arg, out string tag)
+                    ? new ParsedBeaconCommand(BeaconCommandKind.SetTag, tag)
+                    : new ParsedBeaconCommand(BeaconCommandKind.Invalid, Error: "Usage: /btag Expert|Serious|Casual|FirstTime|None");
             case "/bpause":
                 return new ParsedBeaconCommand(BeaconCommandKind.Pause);
             case "/bresume":
                 return new ParsedBeaconCommand(BeaconCommandKind.Resume);
+            case "/bpost":
             case "/bnow":
                 return new ParsedBeaconCommand(BeaconCommandKind.SendNow);
             case "/binfo":

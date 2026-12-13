@@ -71,7 +71,6 @@ public sealed class Plugin : BasePlugin
                 Config,
                 safeLogInfo,
                 safeLogError);
-            _harmony.CreateClassProcessor(typeof(PublisherLifecyclePatches)).Patch();
             Log.LogInfo($"LobbyBeacon v{PluginVersion} started in PUBLISHER mode (EHR detected={hasEhr}).");
         }
         else
@@ -80,7 +79,8 @@ public sealed class Plugin : BasePlugin
                 Config,
                 safeLogInfo,
                 safeLogError,
-                () => Overlay?.Toggle());
+                () => Overlay?.Toggle(),
+                msg => PostToMainThread(() => Log.LogWarning(msg)));
             _harmony.CreateClassProcessor(typeof(BeaconChatPatches)).Patch();
             Log.LogInfo($"LobbyBeacon v{PluginVersion} started in BEACON mode (EHR detected={hasEhr}).");
         }

@@ -100,17 +100,27 @@ public sealed class EmbeddedHttpServer : IDisposable
     private readonly bool _allowLan;
     private readonly Action<string> _logInfo;
     private readonly Action<string> _logError;
+    private readonly Func<string>? _statusJsonProvider;
+    private readonly Func<string, (int StatusCode, string Json)>? _configHandler;
 
     private HttpListener? _listener;
     private Thread? _thread;
     private volatile bool _running;
 
-    public EmbeddedHttpServer(string token, Action<string> logInfo, Action<string> logError, bool allowLan = false)
+    public EmbeddedHttpServer(
+        string token,
+        Action<string> logInfo,
+        Action<string> logError,
+        bool allowLan = false,
+        Func<string>? statusJsonProvider = null,
+        Func<string, (int StatusCode, string Json)>? configHandler = null)
     {
         _token = token ?? "";
         _allowLan = allowLan;
         _logInfo = logInfo;
         _logError = logError;
+        _statusJsonProvider = statusJsonProvider;
+        _configHandler = configHandler;
     }
 
     public bool IsListening { get; private set; }
@@ -227,15 +237,25 @@ public sealed class EmbeddedHttpServer : IDisposable
             }
 
             string path = req.Url?.AbsolutePath?.TrimEnd('/') ?? "";
-            if (req.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
-                (path == "" || path.Equals("/health", StringComparison.OrdinalIgnoreCase)))
+            if (req.HttpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase))
             {
-                WriteResponse(resp, 200, "{\"ok\":true}");
-                return;
+                if (path == "" || path.Equals("/health", StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteResponse(resp, 200, "{\"ok\":true}");
+                    return;
+                }
+
+                if (path.Equals("/status", StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteResponse(resp, 200, _statusJsonProvider?.Invoke() ?? "{\"ok\":true,\"state\":\"offline\"}");
+                    return;
+                }
             }
 
+            bool isConfig = path.Equals("/config", StringComparison.OrdinalIgnoreCase);
+            bool isUpdate = path.Equals("/update", StringComparison.OrdinalIgnoreCase);
             if (!req.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) ||
-                !path.Equals("/update", StringComparison.OrdinalIgnoreCase))
+                (!isUpdate && (!isConfig || _configHandler is null)))
             {
                 WriteResponse(resp, 404, "{\"error\":\"not_found\"}");
                 return;
@@ -256,6 +276,13 @@ public sealed class EmbeddedHttpServer : IDisposable
             if (tooLarge)
             {
                 WriteResponse(resp, 413, "{\"error\":\"payload_too_large\"}");
+                return;
+            }
+
+            if (isConfig)
+            {
+                var (statusCode, json) = _configHandler!(body);
+                WriteResponse(resp, statusCode, json);
                 return;
             }
 

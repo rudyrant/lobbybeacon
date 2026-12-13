@@ -30,12 +30,12 @@ public sealed class RoomCodeAndSanitizerTests
     }
 
     [Fact]
-    public void ChatSanitizer_StripsControlCharsAndTruncatesTo100()
+    public void ChatSanitizer_StripsControlCharsAndTruncatesTo75()
     {
         string raw = "Hello\x00\x07\nWorld\t" + new string('A', 120);
         string cleaned = ChatSanitizer.SanitizeAndTruncate(raw);
 
-        Assert.True(cleaned.Length <= 100);
+        Assert.Equal(75, cleaned.Length);
         Assert.DoesNotContain('\n', cleaned);
         Assert.DoesNotContain('\t', cleaned);
         Assert.DoesNotContain('\0', cleaned);
@@ -46,27 +46,26 @@ public sealed class RoomCodeAndSanitizerTests
     [Fact]
     public void ChatSanitizer_DoesNotSplitSurrogatePairs()
     {
-        string prefix = new string('x', 99);
+        string prefix = new string('x', 74);
         string withEmoji = prefix + "\U0001F680";
-        string cleaned = ChatSanitizer.SanitizeAndTruncate(withEmoji, 100);
-        Assert.Equal(99, cleaned.Length);
-        Assert.False(char.IsHighSurrogate(cleaned[^1]));
+        string cleaned = ChatSanitizer.SanitizeAndTruncate(withEmoji);
+        Assert.Equal(prefix, cleaned);
     }
 }
 
 public sealed class ChatRateLimiterAndDebounceTests
 {
     [Fact]
-    public void RateLimiter_ClampsMinIntervalToAtLeast3Point2Seconds()
+    public void RateLimiter_ClampsMinIntervalToAtLeast4Point5Seconds()
     {
         var limiter = new ChatRateLimiter(0.5);
-        Assert.Equal(3.2, limiter.MinIntervalSeconds, 3);
+        Assert.Equal(4.5, limiter.MinIntervalSeconds, 3);
     }
 
     [Fact]
     public void RateLimiter_DeduplicatesQueuedMessagesAndEnforcesCooldown()
     {
-        var limiter = new ChatRateLimiter(3.5);
+        var limiter = new ChatRateLimiter(5.0);
         Assert.True(limiter.Enqueue("First message"));
         Assert.False(limiter.Enqueue("First message"));
         Assert.True(limiter.Enqueue("Second message"));
@@ -76,9 +75,9 @@ public sealed class ChatRateLimiterAndDebounceTests
         Assert.True(limiter.TryDequeue(t0, out string msg1));
         Assert.Equal("First message", msg1);
 
-        Assert.False(limiter.TryDequeue(t0.AddSeconds(3.1), out _));
-        Assert.False(limiter.TryDequeue(t0.AddSeconds(3.49), out _));
-        Assert.True(limiter.TryDequeue(t0.AddSeconds(3.5), out string msg2));
+        Assert.False(limiter.TryDequeue(t0.AddSeconds(4.4), out _));
+        Assert.False(limiter.TryDequeue(t0.AddSeconds(4.99), out _));
+        Assert.True(limiter.TryDequeue(t0.AddSeconds(5.0), out string msg2));
         Assert.Equal("Second message", msg2);
         Assert.Equal(0, limiter.PendingCount);
     }
@@ -199,19 +198,22 @@ public sealed class TemplateAndStateTests
         Assert.Equal(BeaconStatus.InLobby, state.GetEffectiveStatus(t0.AddSeconds(121), 120, isManualOverride: true));
     }
 
-    [Fact]
-    public void TemplateFormatter_FormatsAndTruncatesToMax100Chars()
+    [Theory]
+    [InlineData(BeaconStatus.InLobby, "NOT STARTING! Leave & join MOD code: ABCDEF (14/15)")]
+    [InlineData(BeaconStatus.InGame, "Mod game active! Leave & join code: ABCDEF (14/15)")]
+    [InlineData(BeaconStatus.Closed, "Setting up next EHR lobby! New code soon!")]
+    public void TemplateFormatter_FormatsDefaultAnnouncements(string status, string expected)
     {
         var now = new DateTimeOffset(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
         var state = new BeaconState
         {
             RoomCode = "ABCDEF",
             Region = "VeryLongCustomRegionNameThatPushesMessageOverLimit",
-            Status = BeaconStatus.InLobby,
+            Status = status,
             Players = 14,
             MaxPlayers = 15,
             Map = "Polus",
-            ModName = "EndlessHostRolesExtraLongName",
+            ModName = "EHR",
             UpdatedUtc = now
         };
 
@@ -224,8 +226,25 @@ public sealed class TemplateAndStateTests
             TemplateFormatter.DefaultTemplateInGame,
             TemplateFormatter.DefaultTemplateClosed);
 
-        Assert.True(msg.Length <= 100);
-        Assert.Contains("ABCDEF", msg);
+        Assert.Equal(expected, msg);
+        Assert.True(msg.Length < 65);
+    }
+
+    [Fact]
+    public void TemplateFormatter_TruncatesAn85CharacterAnnouncementTo75()
+    {
+        var now = new DateTimeOffset(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
+        var state = new BeaconState
+        {
+            RoomCode = "ABCDEF",
+            Status = BeaconStatus.InLobby,
+            UpdatedUtc = now
+        };
+
+        string msg = TemplateFormatter.FormatAnnouncement(
+            state, now, 120, false, "{code} " + new string('x', 78), "", "");
+
+        Assert.Equal("ABCDEF " + new string('x', 68), msg);
     }
 }
 
@@ -239,6 +258,7 @@ public sealed class CommandParserAndPlannerTests
     [InlineData("/bstatus closed", BeaconCommandKind.SetStatus, "Closed")]
     [InlineData("/bpause", BeaconCommandKind.Pause, null)]
     [InlineData("/bresume", BeaconCommandKind.Resume, null)]
+    [InlineData("/bpost", BeaconCommandKind.SendNow, null)]
     [InlineData("/bnow", BeaconCommandKind.SendNow, null)]
     [InlineData("/binfo", BeaconCommandKind.Info, null)]
     [InlineData("/bhud", BeaconCommandKind.ToggleHud, null)]
@@ -277,51 +297,170 @@ public sealed class CommandParserAndPlannerTests
         Assert.Equal(101, planner.SelectRotationTarget(14, 15, 45, t0.AddSeconds(50)));
     }
 
-    [Fact]
-    public void RehostBackoffPlanner_CapsAtFiveRetries()
+    [Theory]
+    [InlineData(10, 9, 15, false)]
+    [InlineData(10, 10, 15, true)]
+    [InlineData(1, 1, 15, false)]
+    [InlineData(1, 2, 15, true)]
+    [InlineData(99, 13, 15, false)]
+    [InlineData(99, 14, 15, true)]
+    [InlineData(10, 2, 2, true)]
+    public void RotationClampsCustomPlayerThreshold(int threshold, int players, int capacity, bool shouldRotate)
     {
-        var planner = new RehostBackoffPlanner(new Random(42));
-        var t0 = new DateTimeOffset(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
+        var planner = new SlotRotationPlanner();
+        var now = DateTimeOffset.UnixEpoch;
+        planner.RecordJoin(101, now);
+        planner.RecordJoin(102, now.AddSeconds(10));
 
-        for (int i = 1; i <= 5; i++)
-        {
-            Assert.True(planner.ScheduleRetry(t0));
-            Assert.Equal(i, planner.ConsecutiveRetries);
-            Assert.True(planner.IsPending);
-            Assert.False(planner.PollDue(t0.AddSeconds(4.9)));
-            Assert.True(planner.PollDue(t0.AddSeconds(10.1)));
-        }
-
-        Assert.False(planner.ScheduleRetry(t0));
+        Assert.Null(planner.SelectRotationTarget(players, capacity, 45, now.AddSeconds(44), rotateMinPlayers: threshold));
+        int? target = planner.SelectRotationTarget(players, capacity, 45, now.AddSeconds(60), rotateMinPlayers: threshold);
+        Assert.Equal(shouldRotate ? 101 : (int?)null, target);
     }
 
     [Fact]
-    public void RehostBackoffPlanner_RetriesAfterFailureAndDetectsTimeout()
+    public void IntentionalRehostWaitsForExitAndSettlesEvenWithAutoRehostDisabled()
     {
-        var planner = new RehostBackoffPlanner(new Random(7));
-        var t0 = new DateTimeOffset(2026, 12, 4, 14, 0, 0, TimeSpan.Zero);
+        var planner = new LobbyHostingPlanner();
+        var now = DateTimeOffset.UnixEpoch;
+        planner.OnLobbyHosted();
+        Assert.True(planner.RequestIntentionalRehost(now));
+        Assert.False(planner.RequestIntentionalRehost(now, waitForDisconnect: true));
+        Assert.Null(planner.PollDue(now, startupReady: true, rehostReady: true));
 
-        Assert.True(planner.NotifyAttemptFailed(t0));
-        Assert.Equal(1, planner.ConsecutiveRetries);
-        Assert.True(planner.PollDue(t0.AddSeconds(11)));
-        Assert.True(planner.IsAttemptInFlight);
-        Assert.False(planner.IsAttemptTimedOut(t0.AddSeconds(25)));
-        Assert.True(planner.IsAttemptTimedOut(t0.AddSeconds(31)));
+        var disconnectedAt = now.AddSeconds(1);
+        planner.OnDisconnected(disconnectedAt, reason: 0, wasHosting: true, autoRehostEnabled: false);
+        planner.CancelDisabledAttempts(autoHostEnabled: false, autoRehostEnabled: false);
+        Assert.False(planner.RequestIntentionalRehost(disconnectedAt, waitForDisconnect: false));
+        Assert.Equal(disconnectedAt.AddSeconds(1.5), planner.NextAttemptUtc);
+        Assert.Null(planner.PollDue(disconnectedAt.AddSeconds(1.499), startupReady: false, rehostReady: true));
+        Assert.Equal(LobbyHostAttempt.Rehost, planner.PollDue(disconnectedAt.AddSeconds(1.5), startupReady: false, rehostReady: true));
 
-        // Timeout or async failure schedules attempt 2..5
-        for (int attempt = 2; attempt <= 5; attempt++)
+        planner.OnLobbyHosted();
+        planner.OnDisconnected(now.AddSeconds(5), reason: 0, wasHosting: true, autoRehostEnabled: true);
+        Assert.False(planner.IsIntentionalRehost);
+        Assert.Null(planner.PollDue(now.AddMinutes(1), startupReady: true, rehostReady: true));
+    }
+
+    [Fact]
+    public void IntentionalRehostWhenDisconnectedIsImmediatelyDueAndCanRetry()
+    {
+        var planner = new LobbyHostingPlanner();
+        var now = DateTimeOffset.UnixEpoch;
+        planner.RequestIntentionalRehost(now);
+        planner.CancelDisabledAttempts(autoHostEnabled: false, autoRehostEnabled: false);
+        Assert.Equal(now, planner.NextAttemptUtc);
+        Assert.Null(planner.PollDue(now, startupReady: false, rehostReady: false));
+        Assert.Equal(LobbyHostAttempt.Rehost, planner.PollDue(now, startupReady: false, rehostReady: true));
+
+        planner.OnDisconnected(now.AddSeconds(1), reason: 215, wasHosting: false, autoRehostEnabled: false);
+        Assert.NotNull(planner.NextAttemptUtc);
+        planner.OnDisconnected(now.AddSeconds(2), reason: 10, wasHosting: false, autoRehostEnabled: false);
+        Assert.False(planner.IsIntentionalRehost);
+        Assert.Null(planner.NextAttemptUtc);
+    }
+
+    [Fact]
+    public void StartupAutoHost_RequiresSixContinuousSecondsOfReadiness()
+    {
+        var planner = new LobbyHostingPlanner();
+        var now = DateTimeOffset.UnixEpoch;
+
+        Assert.Null(planner.PollDue(now, startupReady: false, rehostReady: true));
+        Assert.Null(planner.PollDue(now.AddSeconds(10), startupReady: true, rehostReady: true));
+        Assert.Null(planner.PollDue(now.AddSeconds(15), startupReady: false, rehostReady: true));
+        Assert.Null(planner.PollDue(now.AddSeconds(20), startupReady: true, rehostReady: true));
+        Assert.Null(planner.PollDue(now.AddSeconds(25.999), startupReady: true, rehostReady: true));
+        Assert.Equal(LobbyHostAttempt.Startup, planner.PollDue(now.AddSeconds(26), startupReady: true, rehostReady: true));
+        Assert.Null(planner.PollDue(now.AddSeconds(27), startupReady: true, rehostReady: true));
+
+        planner.OnLobbyHosted();
+        planner.OnDisconnected(now.AddSeconds(28), reason: 104, wasHosting: true, autoRehostEnabled: false);
+        Assert.False(planner.StartupPending);
+        Assert.Null(planner.PollDue(now.AddMinutes(2), startupReady: true, rehostReady: true));
+    }
+
+    [Fact]
+    public void StartupAutoHost_RetriesAtTenTwentyThirtyThenSixtySeconds()
+    {
+        var planner = new LobbyHostingPlanner();
+        var now = DateTimeOffset.UnixEpoch;
+        planner.PollDue(now, startupReady: true, rehostReady: true);
+        now = now.AddSeconds(6);
+        Assert.Equal(LobbyHostAttempt.Startup, planner.PollDue(now, startupReady: true, rehostReady: true));
+        Assert.False(planner.IsAttemptTimedOut(now.AddSeconds(19.999)));
+        now = now.AddSeconds(20);
+        Assert.True(planner.IsAttemptTimedOut(now));
+
+        foreach (int delaySeconds in new[] { 10, 20, 30, 60, 60, 60 })
         {
-            Assert.True(planner.NotifyAttemptFailed(t0.AddSeconds(31 + attempt * 20)));
-            Assert.Equal(attempt, planner.ConsecutiveRetries);
-            Assert.True(planner.PollDue(t0.AddSeconds(42 + attempt * 20)));
+            planner.ScheduleRetry(now);
+            var due = now.AddSeconds(delaySeconds);
+            Assert.Equal(due, planner.NextAttemptUtc);
+            Assert.Null(planner.PollDue(due.AddMilliseconds(-1), startupReady: true, rehostReady: true));
+            Assert.Equal(LobbyHostAttempt.Startup, planner.PollDue(due, startupReady: true, rehostReady: true));
+            now = due.AddSeconds(1);
         }
+    }
 
-        // 6th failure stops retrying
-        Assert.False(planner.NotifyAttemptFailed(t0.AddSeconds(200)));
-        planner.Reset();
-        Assert.Equal(0, planner.ConsecutiveRetries);
-        Assert.False(planner.IsPending);
-        Assert.False(planner.IsAttemptInFlight);
+    [Fact]
+    public void AutoRehost_KeepsRetryingAfterFiveTransientFailures()
+    {
+        var planner = new LobbyHostingPlanner(new Random(42));
+        var now = DateTimeOffset.UnixEpoch;
+        planner.OnLobbyHosted();
+
+        for (int attempt = 0; attempt < 9; attempt++)
+        {
+            planner.OnDisconnected(now, reason: 104, wasHosting: attempt == 0, autoRehostEnabled: true);
+            var due = Assert.IsType<DateTimeOffset>(planner.NextAttemptUtc);
+            if (attempt < 5)
+                Assert.InRange((due - now).TotalSeconds, 5, 10);
+            else
+                Assert.Equal(now.AddSeconds(60), due);
+
+            planner.OnDisconnected(now.AddSeconds(1), reason: 215, wasHosting: false, autoRehostEnabled: true);
+            Assert.Equal(due, planner.NextAttemptUtc);
+            Assert.Null(planner.PollDue(due.AddMilliseconds(-1), startupReady: true, rehostReady: true));
+            Assert.Null(planner.PollDue(due, startupReady: true, rehostReady: false));
+            Assert.Equal(LobbyHostAttempt.Rehost, planner.PollDue(due, startupReady: true, rehostReady: true));
+            now = due.AddSeconds(1);
+        }
+    }
+
+    [Theory]
+    [InlineData(6)]   // Banned
+    [InlineData(11)]  // NotAuthorized
+    [InlineData(115)] // DuplicateConnectionDetected
+    public void AutomaticHosting_StopsOnTerminalDisconnectEvenBetweenAttempts(int reason)
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var startup = new LobbyHostingPlanner();
+        startup.PollDue(now, startupReady: true, rehostReady: true);
+        Assert.Equal(LobbyHostAttempt.Startup, startup.PollDue(now.AddSeconds(6), startupReady: true, rehostReady: true));
+        startup.OnDisconnected(now.AddSeconds(7), reason: 215, wasHosting: false, autoRehostEnabled: false);
+        Assert.Equal(now.AddSeconds(17), startup.NextAttemptUtc);
+        startup.OnDisconnected(now.AddSeconds(8), reason, wasHosting: false, autoRehostEnabled: false);
+        Assert.False(startup.StartupPending);
+        Assert.Null(startup.NextAttemptUtc);
+        Assert.Null(startup.PollDue(now.AddMinutes(2), startupReady: true, rehostReady: true));
+
+        var rehost = new LobbyHostingPlanner();
+        rehost.OnLobbyHosted();
+        rehost.OnDisconnected(now, reason: 104, wasHosting: true, autoRehostEnabled: true);
+        Assert.NotNull(rehost.NextAttemptUtc);
+        rehost.OnDisconnected(now.AddSeconds(1), reason, wasHosting: false, autoRehostEnabled: true);
+        Assert.Null(rehost.NextAttemptUtc);
+        Assert.Null(rehost.PollDue(now.AddMinutes(2), startupReady: true, rehostReady: true));
+    }
+
+    [Fact]
+    public void StartupAutoHost_StopsOnTerminalDisconnectBeforeFirstAttempt()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var planner = new LobbyHostingPlanner();
+        planner.OnDisconnected(now, reason: 11, wasHosting: false, autoRehostEnabled: false);
+        Assert.Null(planner.PollDue(now, startupReady: true, rehostReady: true));
+        Assert.Null(planner.PollDue(now.AddSeconds(6), startupReady: true, rehostReady: true));
     }
 
     [Theory]
@@ -375,9 +514,9 @@ public sealed class CommandParserAndPlannerTests
     [Fact]
     public void ChatSchedulers_AllowRuntimeIntervalUpdatesWithClamping()
     {
-        var limiter = new ChatRateLimiter(4.0);
+        var limiter = new ChatRateLimiter(5.0);
         limiter.UpdateMinInterval(1.0);
-        Assert.Equal(3.2, limiter.MinIntervalSeconds, 3);
+        Assert.Equal(4.5, limiter.MinIntervalSeconds, 3);
         limiter.UpdateMinInterval(5.5);
         Assert.Equal(5.5, limiter.MinIntervalSeconds, 3);
 
@@ -394,5 +533,17 @@ public sealed class CommandParserAndPlannerTests
         Assert.False(RegionHelper.IsMismatch("North America", "NA"));
         Assert.True(RegionHelper.IsMismatch("Europe", "North America"));
         Assert.False(RegionHelper.IsMismatch("", "North America"));
+    }
+
+    [Theory]
+    [InlineData("North America", "north america", true)]
+    [InlineData("Official North America (East)", " AmErIcA ", true)]
+    [InlineData("Europe", "North America", false)]
+    [InlineData("Asia", " ", false)]
+    [InlineData("Asia", null, false)]
+    [InlineData(null, "North America", false)]
+    public void RegionHelper_MatchesPreferenceByCaseInsensitiveSubstring(string? regionName, string? preference, bool expected)
+    {
+        Assert.Equal(expected, RegionHelper.MatchesPreference(regionName, preference));
     }
 }

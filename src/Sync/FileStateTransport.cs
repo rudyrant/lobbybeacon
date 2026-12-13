@@ -5,7 +5,13 @@ namespace LobbyBeacon.Sync;
 
 public static class FileStateTransport
 {
-    public static bool TryWriteAtomic(string path, BeaconState state, out string? error)
+    public static bool TryWriteAtomic(string path, BeaconState state, out string? error) =>
+        TryWriteAtomic(path, () => BeaconStateJson.Serialize(state), allowCopyFallback: true, out error);
+
+    internal static bool TryWriteAtomic(string path, string json) =>
+        TryWriteAtomic(path, () => json, allowCopyFallback: false, out _);
+
+    private static bool TryWriteAtomic(string path, Func<string> getJson, bool allowCopyFallback, out string? error)
     {
         error = null;
         if (string.IsNullOrWhiteSpace(path))
@@ -18,7 +24,7 @@ public static class FileStateTransport
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
 
-            string json = BeaconStateJson.Serialize(state);
+            string json = getJson();
             tmpPath = Path.Combine(dir ?? ".", $".state.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
             File.WriteAllText(tmpPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
@@ -26,7 +32,7 @@ public static class FileStateTransport
             {
                 File.Move(tmpPath, path, overwrite: true);
             }
-            catch (IOException)
+            catch (IOException) when (allowCopyFallback)
             {
                 // Android FUSE/sdcard can occasionally reject File.Move overwrite; fallback to Copy+Delete.
                 File.Copy(tmpPath, path, overwrite: true);

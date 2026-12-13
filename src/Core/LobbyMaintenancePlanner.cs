@@ -46,12 +46,15 @@ public sealed class SlotRotationPlanner
         int maxPlayers,
         int graceSeconds,
         DateTimeOffset nowUtc,
-        double minCooldownBetweenKicksSeconds = 10.0)
+        double minCooldownBetweenKicksSeconds = 10.0,
+        int? rotateMinPlayers = null)
     {
         if (_remoteJoinTimes.Count == 0)
             return null;
 
-        if (totalPlayers < Math.Max(2, maxPlayers - 1))
+        int defaultThreshold = Math.Max(2, maxPlayers - 1);
+        int threshold = Math.Clamp(rotateMinPlayers ?? defaultThreshold, 2, defaultThreshold);
+        if (totalPlayers < threshold)
             return null;
 
         if (_lastRotationUtc != DateTimeOffset.MinValue &&
@@ -84,7 +87,7 @@ public sealed class SlotRotationPlanner
 public static class RehostPolicy
 {
     // Exact numeric values from Among Us DisconnectReasons (2026.9.29) kept Unity-free for unit tests.
-    private const int ExitGame = 0;
+    internal const int ExitGame = 0;
     private const int IncorrectVersion = 5;
     private const int Banned = 6;
     private const int InvalidName = 9;
@@ -102,12 +105,12 @@ public static class RehostPolicy
     private const int PlatformFailedToGetUserBlock = 213;
 
     public static bool ShouldAutoRehost(int disconnectReason) =>
+        disconnectReason is not (ExitGame or IntentionalLeaving or Destroy) && !IsTerminal(disconnectReason);
+
+    public static bool IsTerminal(int disconnectReason) =>
         disconnectReason switch
         {
-            ExitGame
-            or IntentionalLeaving
-            or Destroy
-            or Banned
+            Banned
             or Hacking
             or NotAuthorized
             or InvalidName
@@ -119,85 +122,177 @@ public static class RehostPolicy
             or DuplicateConnectionDetected
             or PlatformParentalControlsBlock
             or PlatformUserBlock
-            or PlatformFailedToGetUserBlock => false,
-            _ => true
+            or PlatformFailedToGetUserBlock => true,
+            _ => false
         };
 }
 
-public sealed class RehostBackoffPlanner
+public enum LobbyHostAttempt
 {
-    public const int MaxConsecutiveRetries = 5;
-    public const double DefaultAttemptTimeoutSeconds = 20.0;
+    Startup,
+    Rehost
+}
+
+public sealed class LobbyHostingPlanner
+{
+    private const int StartupSettleSeconds = 6;
+    private const int InitialRehostRetries = 5;
+    private const int PeriodicRetrySeconds = 60;
+    private const int AttemptTimeoutSeconds = 20;
 
     private readonly Random _random;
-    private int _consecutiveFailures;
-    private DateTimeOffset? _nextAttemptUtc;
+    private int _retryCount;
+    private bool _hosting;
+    private bool _waitingForIntentionalDisconnect;
+    private DateTimeOffset? _startupReadySinceUtc;
     private DateTimeOffset? _attemptStartedUtc;
 
-    public RehostBackoffPlanner(Random? random = null)
+    public LobbyHostingPlanner(Random? random = null)
     {
         _random = random ?? new Random();
     }
 
-    public int ConsecutiveRetries => _consecutiveFailures;
-    public bool IsPending => _nextAttemptUtc.HasValue;
-    public bool IsAttemptInFlight => _attemptStartedUtc.HasValue;
+    public bool StartupPending { get; private set; } = true;
+    public bool IsIntentionalRehost { get; private set; }
+    public int ConsecutiveTimeouts { get; private set; }
+    public bool IsAuthSuspectedExpired => ConsecutiveTimeouts >= 2;
+    public LobbyHostAttempt? Action { get; private set; }
+    public DateTimeOffset? NextAttemptUtc { get; private set; }
 
-    public bool ScheduleRetry(DateTimeOffset nowUtc)
+    public void OnLobbyHosted()
     {
-        if (_nextAttemptUtc.HasValue)
-            return true;
+        _hosting = true;
+        StartupPending = false;
+        ConsecutiveTimeouts = 0;
+        ClearAttempts();
+    }
 
-        if (_consecutiveFailures >= MaxConsecutiveRetries)
+    public bool RequestIntentionalRehost(DateTimeOffset nowUtc, bool? waitForDisconnect = null)
+    {
+        if (IsIntentionalRehost)
             return false;
 
-        _consecutiveFailures++;
-        _attemptStartedUtc = null;
-        double delaySeconds = 5.0 + _random.NextDouble() * 5.0; // 5-10s randomized backoff
-        _nextAttemptUtc = nowUtc.AddSeconds(delaySeconds);
+        StartupPending = false;
+        ClearAttempts();
+        IsIntentionalRehost = true;
+        Action = LobbyHostAttempt.Rehost;
+        _waitingForIntentionalDisconnect = waitForDisconnect ?? _hosting;
+        NextAttemptUtc = _waitingForIntentionalDisconnect ? null : nowUtc;
         return true;
     }
 
-    public bool PollDue(DateTimeOffset nowUtc)
+    public void OnDisconnected(DateTimeOffset nowUtc, int reason, bool wasHosting, bool autoRehostEnabled)
     {
-        if (!_nextAttemptUtc.HasValue || nowUtc < _nextAttemptUtc.Value)
-            return false;
+        _hosting = false;
+        if (IsIntentionalRehost && reason == RehostPolicy.ExitGame && !_attemptStartedUtc.HasValue)
+        {
+            NextAttemptUtc = nowUtc.AddSeconds(1.5);
+            _waitingForIntentionalDisconnect = false;
+            return;
+        }
+        _waitingForIntentionalDisconnect = false;
 
-        _nextAttemptUtc = null;
+        if (RehostPolicy.IsTerminal(reason) ||
+            ((wasHosting || Action.HasValue) && !RehostPolicy.ShouldAutoRehost(reason)))
+        {
+            StartupPending = false;
+            ClearAttempts();
+            return;
+        }
+
+        if (autoRehostEnabled && wasHosting)
+            Action = LobbyHostAttempt.Rehost;
+
+        if (Action == LobbyHostAttempt.Startup || ((autoRehostEnabled || IsIntentionalRehost) && Action == LobbyHostAttempt.Rehost))
+            ScheduleRetry(nowUtc);
+    }
+
+    public void CancelDisabledAttempts(bool autoHostEnabled, bool autoRehostEnabled)
+    {
+        if ((Action == LobbyHostAttempt.Startup && !autoHostEnabled) ||
+            (Action == LobbyHostAttempt.Rehost && !autoRehostEnabled && !IsIntentionalRehost))
+            ClearAttempts();
+    }
+
+    public LobbyHostAttempt? PollDue(DateTimeOffset nowUtc, bool startupReady, bool rehostReady)
+    {
+        _startupReadySinceUtc = startupReady ? _startupReadySinceUtc ?? nowUtc : null;
+
+        if (_waitingForIntentionalDisconnect)
+        {
+            if (!rehostReady)
+                return null;
+
+            _hosting = false;
+            _waitingForIntentionalDisconnect = false;
+            NextAttemptUtc = nowUtc.AddSeconds(1.5);
+            return null;
+        }
+
+        if (_attemptStartedUtc.HasValue || (NextAttemptUtc is DateTimeOffset due && nowUtc < due))
+            return null;
+
+        if (Action == LobbyHostAttempt.Rehost)
+        {
+            if (!rehostReady)
+                return null;
+        }
+        else
+        {
+            if (!StartupPending || _startupReadySinceUtc is not DateTimeOffset readySince ||
+                nowUtc < readySince.AddSeconds(StartupSettleSeconds))
+                return null;
+
+            Action = LobbyHostAttempt.Startup;
+        }
+
+        NextAttemptUtc = null;
         _attemptStartedUtc = nowUtc;
-        return true;
+        return Action;
     }
 
-    public bool IsAttemptTimedOut(DateTimeOffset nowUtc, double timeoutSeconds = DefaultAttemptTimeoutSeconds)
-    {
-        if (!_attemptStartedUtc.HasValue)
-            return false;
+    public bool IsAttemptTimedOut(DateTimeOffset nowUtc) =>
+        _attemptStartedUtc is DateTimeOffset started && nowUtc >= started.AddSeconds(AttemptTimeoutSeconds);
 
-        return (nowUtc - _attemptStartedUtc.Value).TotalSeconds >= Math.Max(1.0, timeoutSeconds);
-    }
-
-    public bool NotifyAttemptFailed(DateTimeOffset nowUtc)
+    public void ScheduleRetry(DateTimeOffset nowUtc, bool isTimeout = false)
     {
+        if (!Action.HasValue || NextAttemptUtc.HasValue)
+            return;
+
+        if (isTimeout)
+            ConsecutiveTimeouts++;
+
+        double delaySeconds = PeriodicRetrySeconds;
+        if (Action == LobbyHostAttempt.Startup && _retryCount < 3)
+            delaySeconds = 10 * ++_retryCount;
+        else if (Action == LobbyHostAttempt.Rehost && _retryCount < InitialRehostRetries)
+        {
+            _retryCount++;
+            delaySeconds = 5.0 + _random.NextDouble() * 5.0;
+        }
+
         _attemptStartedUtc = null;
-        return ScheduleRetry(nowUtc);
+        NextAttemptUtc = nowUtc.AddSeconds(delaySeconds);
     }
 
-    public void Reset()
+    private void ClearAttempts()
     {
-        _consecutiveFailures = 0;
-        _nextAttemptUtc = null;
-        _attemptStartedUtc = null;
-    }
-
-    public void CancelPending()
-    {
-        _nextAttemptUtc = null;
+        IsIntentionalRehost = false;
+        _waitingForIntentionalDisconnect = false;
+        Action = null;
+        NextAttemptUtc = null;
+        _retryCount = 0;
+        _startupReadySinceUtc = null;
         _attemptStartedUtc = null;
     }
 }
 
 public static class RegionHelper
 {
+    public static bool MatchesPreference(string? regionName, string? preferredRegion) =>
+        !string.IsNullOrWhiteSpace(preferredRegion) &&
+        regionName?.Contains(preferredRegion.Trim(), StringComparison.OrdinalIgnoreCase) == true;
+
     public static bool IsMismatch(string? beaconRegion, string? publisherRegion)
     {
         if (string.IsNullOrWhiteSpace(beaconRegion) || string.IsNullOrWhiteSpace(publisherRegion))

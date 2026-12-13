@@ -15,12 +15,17 @@ internal static class CommonLifecyclePatches
         {
             Plugin.Publisher?.OnLobbyStart();
             Plugin.Beacon?.OnLobbyStart();
+            QueueBeaconStatusRefresh();
         }
         catch (Exception ex)
         {
             Plugin.Log.LogError($"LobbyStartPostfix error: {ex}");
         }
     }
+
+    [HarmonyPatch(typeof(LobbyBehaviour), nameof(LobbyBehaviour.OnDestroy))]
+    [HarmonyPostfix]
+    private static void LobbyDestroyPostfix() => QueueBeaconStatusRefresh();
 
     [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnPlayerJoined))]
     [HarmonyPostfix]
@@ -30,6 +35,7 @@ internal static class CommonLifecyclePatches
         {
             Plugin.Publisher?.OnPlayersChanged();
             Plugin.Beacon?.OnPlayerJoined(data);
+            QueueBeaconStatusRefresh();
         }
         catch (Exception ex)
         {
@@ -45,6 +51,7 @@ internal static class CommonLifecyclePatches
         {
             Plugin.Publisher?.OnPlayersChanged();
             Plugin.Beacon?.OnPlayerLeft(data);
+            QueueBeaconStatusRefresh();
         }
         catch (Exception ex)
         {
@@ -66,28 +73,11 @@ internal static class CommonLifecyclePatches
                 : null;
             Plugin.Publisher?.OnDisconnected();
             Plugin.Beacon?.OnDisconnected(reason, customReason);
+            QueueBeaconStatusRefresh();
         }
         catch (Exception ex)
         {
             Plugin.Log.LogError($"OnDisconnectedPostfix error: {ex}");
-        }
-    }
-}
-
-[HarmonyPatch]
-internal static class PublisherLifecyclePatches
-{
-    [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnGameJoined))]
-    [HarmonyPostfix]
-    private static void OnGameJoinedPostfix()
-    {
-        try
-        {
-            Plugin.Publisher?.OnGameJoined();
-        }
-        catch (Exception ex)
-        {
-            Plugin.Log.LogError($"OnGameJoinedPostfix error: {ex}");
         }
     }
 
@@ -98,10 +88,27 @@ internal static class PublisherLifecyclePatches
         try
         {
             Plugin.Publisher?.OnGameStart();
+            QueueBeaconStatusRefresh();
+            Plugin.Beacon?.OnGameStart();
         }
         catch (Exception ex)
         {
             Plugin.Log.LogError($"ShipStartPostfix error: {ex}");
+        }
+    }
+
+    [HarmonyPatch(typeof(AmongUsClient), nameof(AmongUsClient.OnGameJoined))]
+    [HarmonyPostfix]
+    private static void OnGameJoinedPostfix()
+    {
+        try
+        {
+            Plugin.Publisher?.OnGameJoined();
+            QueueBeaconStatusRefresh();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogError($"OnGameJoinedPostfix error: {ex}");
         }
     }
 
@@ -112,17 +119,42 @@ internal static class PublisherLifecyclePatches
         try
         {
             Plugin.Publisher?.OnGameEnd();
+            QueueBeaconStatusRefresh();
         }
         catch (Exception ex)
         {
             Plugin.Log.LogError($"OnGameEndPostfix error: {ex}");
         }
     }
+
+    [HarmonyPatch(typeof(InnerNetClient), nameof(InnerNetClient.ChangeGamePublic))]
+    [HarmonyPostfix]
+    private static void ChangeGamePublicPostfix() => QueueBeaconStatusRefresh();
+
+    private static void QueueBeaconStatusRefresh()
+    {
+        if (Plugin.Beacon is { } beacon)
+            Plugin.PostToMainThread(beacon.RefreshLobbyStatus);
+    }
 }
 
 [HarmonyPatch]
 internal static class BeaconChatPatches
 {
+    [HarmonyPatch(typeof(ChatController), nameof(ChatController.AddChat))]
+    [HarmonyPostfix]
+    private static void ChatReceivedPostfix(PlayerControl sourcePlayer, string chatText)
+    {
+        try
+        {
+            Plugin.Beacon?.OnChatReceived(sourcePlayer, chatText);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogError($"ChatReceivedPostfix error: {ex}");
+        }
+    }
+
     [HarmonyPatch(typeof(ChatController), nameof(ChatController.SendChat))]
     [HarmonyPrefix]
     private static bool ChatSendPrefix(ChatController __instance)

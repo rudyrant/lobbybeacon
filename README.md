@@ -7,7 +7,7 @@ Single-DLL BepInEx 6 (`IL2CPP`, `net6.0`) companion plugin for **Among Us (`2026
 Because `+25` host-authority modded lobbies are excluded from vanilla *Find Game*, unmodified vanilla clients (PC, mobile, console) can still join via their 6-letter room code. `LobbyBeacon.dll` bundles two modes in a single drop-in DLL with zero extra runtime dependencies:
 
 - **`Publisher` mode** (installed alongside EHR `com.gurge44.endlesshostroles`): Read-only observer of room code, region, status (`InLobby` / `InGame` / `Closed`), player count, max players, and map. Publishes state to `state.json` and/or HTTP `POST /update`.
-- **`Beacon` mode** (installed on an unmodded vanilla client): Hosts an unmodified `+0` public vanilla lobby, welcomes joining players via rate-limited `PlayerControl.LocalPlayer.RpcSendChat` (`>= 3.2s`, `<= 100` chars), guards against region mismatches, and optionally rotates AFK slots or auto-rehosts on 10-minute idle timeout.
+- **`Beacon` mode** (installed on an unmodded vanilla client): Hosts an unmodified `+0` public vanilla lobby, welcomes joining players via rate-limited `PlayerControl.LocalPlayer.RpcSendChat` (`>= 3.2s`, `<= 75` chars), guards against region mismatches, and optionally rotates AFK slots or auto-rehosts on 10-minute idle timeout.
 
 ---
 

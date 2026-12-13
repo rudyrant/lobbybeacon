@@ -1,10 +1,18 @@
 namespace LobbyBeacon.Core;
 
+public static class AutoChatPolicy
+{
+    public const int DefaultMinPlayers = 5;
+
+    public static bool MeetsPlayerThreshold(int playerCount, int minPlayers) =>
+        playerCount >= Math.Max(1, minPlayers);
+}
+
 public sealed class ChatRateLimiter
 {
-    public const double HardMinIntervalSeconds = 3.2;
+    public const double HardMinIntervalSeconds = 4.5;
 
-    private readonly Queue<string> _queue = new();
+    private readonly List<(string Message, bool IsAutomated)> _queue = new();
     private double _minIntervalSeconds;
     private DateTimeOffset _lastSentUtc = DateTimeOffset.MinValue;
 
@@ -22,20 +30,29 @@ public sealed class ChatRateLimiter
         _minIntervalSeconds = Math.Max(HardMinIntervalSeconds, configuredIntervalSeconds);
     }
 
-    public bool Enqueue(string? rawMessage)
+    public bool Enqueue(string? rawMessage) => Enqueue(rawMessage, isAutomated: false);
+
+    public bool Enqueue(string? rawMessage, bool isAutomated)
     {
         string sanitized = ChatSanitizer.SanitizeAndTruncate(rawMessage);
         if (string.IsNullOrEmpty(sanitized))
             return false;
 
-        if (_queue.Contains(sanitized))
+        int existingIndex = _queue.FindIndex(entry => entry.Message == sanitized);
+        if (existingIndex >= 0)
+        {
+            if (!isAutomated)
+                _queue[existingIndex] = (sanitized, false);
             return false;
+        }
 
-        _queue.Enqueue(sanitized);
+        _queue.Add((sanitized, isAutomated));
         return true;
     }
 
     public void Clear() => _queue.Clear();
+
+    public void DropAutomatedMessages() => _queue.RemoveAll(entry => entry.IsAutomated);
 
     public double RemainingCooldownSeconds(DateTimeOffset nowUtc)
     {
@@ -54,7 +71,8 @@ public sealed class ChatRateLimiter
         if (RemainingCooldownSeconds(nowUtc) > 0)
             return false;
 
-        message = _queue.Dequeue();
+        message = _queue[0].Message;
+        _queue.RemoveAt(0);
         _lastSentUtc = nowUtc;
         return true;
     }
